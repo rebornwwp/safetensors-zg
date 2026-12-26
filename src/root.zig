@@ -307,7 +307,10 @@ pub const SafeTensorsFile = struct {
 /// Parses JSON header from a slice into tensor metadata
 fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
     var tensors = std.ArrayList(TensorInfo).empty;
-    defer tensors.deinit(allocator);
+    errdefer {
+        for (tensors.items) |*t| t.deinit(allocator);
+        tensors.deinit(allocator);
+    }
 
     var scanner = JsonScanner.init(json);
     try scanner.expectToken(.ObjectBegin);
@@ -343,6 +346,8 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
         var dtype: ?Dtype = null;
         var shape: ?[]usize = null;
+        // On error before ownership moves into `tensors`, free the shape slice.
+        errdefer if (shape) |s| allocator.free(s);
         var start_offset: ?usize = null;
         var end_offset: ?usize = null;
 
@@ -421,16 +426,23 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
             return Error.InvalidHeader;
         }
 
-        // Create tensor info
-        try tensors.append(allocator, TensorInfo{
-            .name = try allocator.dupe(u8, tensor_name),
-            .dtype = dtype.?,
-            .shape = shape.?, // Already owned
-            .data_offset = .{
-                .start = start_offset.?,
-                .end = end_offset.?,
-            },
-        });
+        // Create tensor info; name dupe and append are the only fallible steps
+        // here, so a block-scoped errdefer covers the name without risking a
+        // double free once the info is owned by `tensors`.
+        {
+            const owned_name = try allocator.dupe(u8, tensor_name);
+            errdefer allocator.free(owned_name);
+            try tensors.append(allocator, TensorInfo{
+                .name = owned_name,
+                .dtype = dtype.?,
+                .shape = shape.?, // Already owned
+                .data_offset = .{
+                    .start = start_offset.?,
+                    .end = end_offset.?,
+                },
+            });
+        }
+        shape = null; // ownership moved into tensors
 
         if (try scanner.peek() == .Comma) {
             _ = try scanner.nextToken(); // consume ','
@@ -832,12 +844,40 @@ test "malformed headers return errors instead of panicking" {
         "{\"w\":{\"dtype\":\"U8\",!}}", // invalid char where peek() looks
         "{\"__metadata__\":{\"a\":1 tru}}", // invalid literal where peek() looks
         "{\"w\":{", // truncated input
+        "{\"w\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}} trailing", // garbage after object
     };
     for (cases) |header| {
         const buf = try testBuffer(a, header, 8);
         defer a.free(buf);
         try std.testing.expectError(Error.InvalidHeader, SafeTensorsFile.deserialize(buf, a));
     }
+}
+
+test "missing required tensor fields rejected" {
+    const a = std.testing.allocator;
+    const header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[3]}}";
+    const buf = try testBuffer(a, header, 8);
+    defer a.free(buf);
+    try std.testing.expectError(Error.InvalidHeader, SafeTensorsFile.deserialize(buf, a));
+}
+
+test "error paths free already-parsed tensors (no leaks)" {
+    const a = std.testing.allocator;
+    const Case = struct { header: []const u8, err: anyerror };
+    const cases = [_]Case{
+        // first tensor valid, second has an unsupported dtype
+        .{ .header = "{\"ok\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]},\"bad\":{\"dtype\":\"NOPE\",\"shape\":[1],\"data_offsets\":[3,4]}}", .err = Error.UnsupportedDtype },
+        // first tensor valid, second is truncated mid-object
+        .{ .header = "{\"ok\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]},\"bad\":{\"dtype\":\"U8\",", .err = Error.InvalidHeader },
+        // shape allocated, then a required field turns out to be missing
+        .{ .header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[3]}}", .err = Error.InvalidHeader },
+    };
+    for (cases) |case| {
+        const buf = try testBuffer(a, case.header, 8);
+        defer a.free(buf);
+        try std.testing.expectError(case.err, SafeTensorsFile.deserialize(buf, a));
+    }
+    // testing.allocator fails the test if any name/shape/list allocation leaks.
 }
 
 test "deserialize" {
