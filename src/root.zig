@@ -404,8 +404,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
                 end_offset = try std.fmt.parseInt(usize, scanner.tokenString(), 10);
 
                 try scanner.expectToken(.ArrayEnd);
-            } else { // unknown prop
-                std.debug.print("Unexpected property: {s}@0x{x}\n", .{ scanner.tokenString(), scanner.pos });
+            } else { // unknown prop: skip its value
                 try scanner.skipValue();
             }
 
@@ -419,7 +418,6 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
         // Validate tensor info
         if (dtype == null or shape == null or start_offset == null or end_offset == null) {
-            std.debug.print("{?} {?any} {?any} {?any}\n", .{ dtype, shape, start_offset, end_offset });
             return Error.InvalidHeader;
         }
 
@@ -675,6 +673,17 @@ const JsonScanner = struct {
     }
 };
 
+/// Test helper: build a spec-shaped file buffer (LE size prefix + padded JSON header + zeroed data).
+fn testBuffer(allocator: std.mem.Allocator, header: []const u8, data_len: usize) ![]align(8) u8 {
+    const padded = (header.len + 7) & ~(@as(usize, 7));
+    const buf = try allocator.alignedAlloc(u8, .@"8", 8 + padded + data_len);
+    std.mem.writeInt(u64, buf[0..8], header.len, .little);
+    @memcpy(buf[8 .. 8 + header.len], header);
+    if (padded > header.len) @memset(buf[8 + header.len .. 8 + padded], ' ');
+    @memset(buf[8 + padded ..], 0);
+    return buf;
+}
+
 test "serialize one caller-owned tensor" {
     const testing = std.testing;
     const shape = [_]usize{3};
@@ -802,6 +811,17 @@ test "deserialize accepts unaligned buffer for u8 tensors" {
     defer file.deinit();
     const view = try file.get("v");
     try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3 }, view.data);
+}
+
+test "unknown properties are skipped silently" {
+    const a = std.testing.allocator;
+    const header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3],\"extra\":{\"nested\":[1,2]},\"flag\":true,\"note\":\"text\"}}";
+    const buf = try testBuffer(a, header, 8);
+    defer a.free(buf);
+    var f = try SafeTensorsFile.deserialize(buf, a);
+    defer f.deinit();
+    const v = try f.get("w");
+    try std.testing.expectEqual(@as(usize, 3), v.data.len);
 }
 
 test "deserialize" {
