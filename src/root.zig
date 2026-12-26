@@ -10,6 +10,7 @@ pub const Error = error{
     InvalidHeaderEnd,
     InvalidDtype,
     InvalidTensorShape,
+    InvalidTensorName,
     InvalidOffset,
     NonSequentialOffsets,
     TensorNotFound,
@@ -184,7 +185,7 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
 
         // tensor name (JSON-escaped)
         try writer.writeAll("\"");
-        if (tensor.name.len == 0) return Error.InvalidTensorShape;
+        if (tensor.name.len == 0) return Error.InvalidTensorName;
         for (tensor.name) |c| {
             switch (c) {
                 '"' => try writer.writeAll("\\\""),
@@ -325,6 +326,36 @@ pub const SafeTensorsFile = struct {
         const padded_header_size = (header_size + 7) & ~(@as(usize, 7));
 
         const tensors = try parseHeader(data[8..header_end], allocator);
+        errdefer {
+            for (tensors) |*t| t.deinit(allocator);
+            allocator.free(tensors);
+        }
+
+        // Validate the data section like the official implementation:
+        // tensors (sorted by offset) must be contiguous, each span must match
+        // prod(shape) * dtype.size(), and together they must cover the data
+        // section exactly.
+        const data_section_len = data.len -| (8 + padded_header_size);
+        var expected_start: usize = 0;
+        for (tensors) |t| {
+            var n: usize = 1;
+            var has_zero = false;
+            for (t.shape) |d| {
+                if (d == 0) {
+                    has_zero = true;
+                    continue;
+                }
+                n = std.math.mul(usize, n, d) catch return Error.TensorShapeOverflow;
+            }
+            const expected = if (has_zero) 0 else std.math.mul(usize, n, t.dtype.size()) catch return Error.TensorShapeOverflow;
+            const s = t.data_offset.start;
+            const e = t.data_offset.end;
+            if (e - s != expected) return Error.TensorInvalidInfo;
+            if (s != expected_start) return Error.NonSequentialOffsets;
+            expected_start = e;
+        }
+        if (expected_start != data_section_len) return Error.IncompleteBuffer;
+
         return Self{
             .allocator = allocator,
             .header_size = padded_header_size,
@@ -486,13 +517,13 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
     }
     // Reject trailing garbage after the closing brace (serde_json does the same).
     try scanner.expectToken(.End);
-    if (build_options.enable_sort) {
-        std.sort.insertion(TensorInfo, tensors.items, {}, struct {
-            fn lessThan(_: void, a: TensorInfo, b: TensorInfo) bool {
-                return a.data_offset.start < b.data_offset.start;
-            }
-        }.lessThan);
-    }
+    // Always sort by offset: the official impl accepts headers in any order
+    // and sorts before validating contiguity.
+    std.sort.insertion(TensorInfo, tensors.items, {}, struct {
+        fn lessThan(_: void, a: TensorInfo, b: TensorInfo) bool {
+            return a.data_offset.start < b.data_offset.start;
+        }
+    }.lessThan);
     return tensors.toOwnedSlice(allocator);
 }
 
@@ -899,14 +930,11 @@ test "roundtrip odd-length f32 tensors (spec alignment)" {
 test "get rejects offsets misaligned for the dtype" {
     const testing = std.testing;
     const allocator = testing.allocator;
-    const header = "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[1,5]}}";
-    const padded = (header.len + 7) & ~(@as(usize, 7));
-    const buf = try allocator.alignedAlloc(u8, .@"8", 8 + padded + 8);
+    // u8 at [0,1] then F32 at [1,5]: contiguous and size-correct, but the F32
+    // span starts at an address that is not 4-byte aligned.
+    const header = "{\"p\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[1,5]}}";
+    const buf = try testBuffer(allocator, header, 5);
     defer allocator.free(buf);
-    std.mem.writeInt(u64, buf[0..8], header.len, .little);
-    @memcpy(buf[8 .. 8 + header.len], header);
-    @memset(buf[8 + header.len .. 8 + padded], ' ');
-    @memset(buf[8 + padded ..], 0);
     var file = try SafeTensorsFile.deserialize(buf, allocator);
     defer file.deinit();
     try testing.expectError(Error.UnalignedTensor, file.get("w"));
@@ -934,7 +962,7 @@ test "deserialize accepts unaligned buffer for u8 tensors" {
 test "unknown properties are skipped silently" {
     const a = std.testing.allocator;
     const header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3],\"extra\":{\"nested\":[1,2]},\"flag\":true,\"note\":\"text\"}}";
-    const buf = try testBuffer(a, header, 8);
+    const buf = try testBuffer(a, header, 3);
     defer a.free(buf);
     var f = try SafeTensorsFile.deserialize(buf, a);
     defer f.deinit();
@@ -1049,7 +1077,7 @@ test "escaped tensor names are decoded on parse" {
         .{ .header = "{\"a\\nb\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}", .name = "a\nb" },
     };
     for (cases) |case| {
-        const buf = try testBuffer(a, case.header, 8);
+        const buf = try testBuffer(a, case.header, 3);
         defer a.free(buf);
         var f = try SafeTensorsFile.deserialize(buf, a);
         defer f.deinit();
@@ -1070,6 +1098,60 @@ test "invalid escapes rejected" {
         defer a.free(buf);
         try std.testing.expectError(Error.InvalidHeader, SafeTensorsFile.deserialize(buf, a));
     }
+}
+
+test "data section validation mirrors official impl" {
+    const a = std.testing.allocator;
+    const Case = struct { header: []const u8, data_len: usize, err: anyerror };
+    const cases = [_]Case{
+        // shape claims 40000 bytes but span is 16
+        .{ .header = "{\"x\":{\"dtype\":\"F32\",\"shape\":[100,100],\"data_offsets\":[0,16]}}", .data_len = 16, .err = Error.TensorInvalidInfo },
+        // overlapping offsets
+        .{ .header = "{\"x\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]},\"y\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}", .data_len = 16, .err = Error.NonSequentialOffsets },
+        // gap between tensors
+        .{ .header = "{\"x\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]},\"y\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[8,12]}}", .data_len = 12, .err = Error.NonSequentialOffsets },
+        // trailing extra bytes after the last tensor
+        .{ .header = "{\"x\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}", .data_len = 8, .err = Error.IncompleteBuffer },
+        // data section shorter than declared
+        .{ .header = "{\"x\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}", .data_len = 8, .err = Error.IncompleteBuffer },
+        // shape product overflows usize
+        .{ .header = "{\"x\":{\"dtype\":\"F32\",\"shape\":[18446744073709551615,2],\"data_offsets\":[0,0]}}", .data_len = 0, .err = Error.TensorShapeOverflow },
+    };
+    for (cases) |case| {
+        const buf = try testBuffer(a, case.header, case.data_len);
+        defer a.free(buf);
+        try std.testing.expectError(case.err, SafeTensorsFile.deserialize(buf, a));
+    }
+}
+
+test "zero-sized tensor and unordered header accepted" {
+    const a = std.testing.allocator;
+    // zero dim -> zero bytes, like the official test_zero_sized_tensor
+    const zero_header = "{\"test\":{\"dtype\":\"I32\",\"shape\":[2,0],\"data_offsets\":[0,0]}}";
+    const zbuf = try testBuffer(a, zero_header, 0);
+    defer a.free(zbuf);
+    var zf = try SafeTensorsFile.deserialize(zbuf, a);
+    defer zf.deinit();
+    const zv = try zf.get("test");
+    try std.testing.expectEqual(@as(usize, 0), zv.data.len);
+
+    // tensors may appear in any order in the header; sorted before validation
+    const unordered = "{\"b\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[4,7]},\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}";
+    const ubuf = try testBuffer(a, unordered, 7);
+    defer a.free(ubuf);
+    var uf = try SafeTensorsFile.deserialize(ubuf, a);
+    defer uf.deinit();
+    _ = try uf.get("a");
+    _ = try uf.get("b");
+}
+
+test "serialize rejects empty tensor name" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{3};
+    const data: [3]u8 align(8) = .{ 1, 2, 3 };
+    var backing = [_]Tensor{.{ .name = "", .dtype = .u8, .shape = &shape, .data = &data }};
+    const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
+    try std.testing.expectError(Error.InvalidTensorName, serializeTensors(tensors, a));
 }
 
 test "deserialize" {
