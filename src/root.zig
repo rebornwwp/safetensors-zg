@@ -131,6 +131,19 @@ pub const Tensor = struct {
     data: []align(8) const u8,
 };
 
+fn tensorLess(a: Tensor, b: Tensor) bool {
+    if (a.dtype.size() != b.dtype.size()) return a.dtype.size() > b.dtype.size();
+    return std.mem.lessThan(u8, a.name, b.name);
+}
+
+fn tensorInfoLess(_: void, a: TensorInfo, b: TensorInfo) bool {
+    return a.data_offset.start < b.data_offset.start;
+}
+
+fn tensorIndexLess(items: []Tensor, a: usize, b: usize) bool {
+    return tensorLess(items[a], items[b]);
+}
+
 /// Writes the JSON header for `tensors` in `order` (or natural order if null).
 /// Used twice: once with a discarding writer to compute the exact JSON length,
 /// then directly into the output buffer.
@@ -204,12 +217,22 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
     }
 
     // Sort by dtype alignment (descending) and then by name as done in the
-    // official impl. Sort indices rather than copying whole Tensor structs;
-    // small lists use a stack buffer so the common case needs no extra alloc.
+    // official impl. Check sortedness in O(n) first (typical for already-built
+    // files) and otherwise pdq-sort indices rather than copying Tensor structs;
+    // small lists use a stack buffer so no extra allocation is needed.
+    var already_sorted = true;
+    if (build_options.enable_sort) {
+        for (tensors.items[1..], 0..) |t, i| {
+            if (tensorLess(t, tensors.items[i])) {
+                already_sorted = false;
+                break;
+            }
+        }
+    }
     var stack_order: [64]usize = undefined;
     var heap_order: ?[]usize = null;
     defer if (heap_order) |o| allocator.free(o);
-    const order: ?[]usize = if (build_options.enable_sort and tensors.items.len > 1) blk: {
+    const order: ?[]usize = if (build_options.enable_sort and !already_sorted and tensors.items.len > 1) blk: {
         const indices = if (tensors.items.len <= stack_order.len)
             stack_order[0..tensors.items.len]
         else blk2: {
@@ -217,16 +240,7 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
             break :blk2 heap_order.?;
         };
         for (0..indices.len) |i| indices[i] = i;
-        std.sort.insertion(usize, indices, tensors.items, struct {
-            fn lessThan(items: []Tensor, a: usize, b: usize) bool {
-                const ta = items[a];
-                const tb = items[b];
-                if (ta.dtype.size() != tb.dtype.size()) {
-                    return ta.dtype.size() > tb.dtype.size();
-                }
-                return std.mem.lessThan(u8, ta.name, tb.name);
-            }
-        }.lessThan);
+        std.sort.pdq(usize, indices, tensors.items, tensorIndexLess);
         break :blk indices;
     } else null;
 
@@ -509,12 +523,11 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
     // Reject trailing garbage after the closing brace (serde_json does the same).
     try scanner.expectToken(.End);
     // Always sort by offset: the official impl accepts headers in any order
-    // and sorts before validating contiguity.
-    std.sort.insertion(TensorInfo, tensors.items, {}, struct {
-        fn lessThan(_: void, a: TensorInfo, b: TensorInfo) bool {
-            return a.data_offset.start < b.data_offset.start;
-        }
-    }.lessThan);
+    // and sorts before validating contiguity. Already-ordered headers (the
+    // common case) skip the sort via an O(n) check.
+    if (!std.sort.isSorted(TensorInfo, tensors.items, {}, tensorInfoLess)) {
+        std.sort.pdq(TensorInfo, tensors.items, {}, tensorInfoLess);
+    }
     return tensors.toOwnedSlice(allocator);
 }
 
@@ -886,6 +899,90 @@ test "deserialize allocates metadata from a single arena" {
     // 300 tensors previously required ~601 backend allocations (one per name
     // and shape, plus list growth); with an arena it is a constant handful.
     try std.testing.expect(counter.count <= 6);
+}
+
+test "large unordered header is sorted by offset" {
+    const a = std.testing.allocator;
+    const n = 500;
+    var json = std.ArrayList(u8).empty;
+    defer json.deinit(a);
+    try json.appendSlice(a, "{");
+    var entry_buf: [160]u8 = undefined;
+    for (0..n) |i| {
+        if (i != 0) try json.appendSlice(a, ",");
+        const start = (n - 1 - i) * 4;
+        const entry = try std.fmt.bufPrint(&entry_buf, "\"t{d}\":{{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[{d},{d}]}}", .{ i, start, start + 4 });
+        try json.appendSlice(a, entry);
+    }
+    try json.appendSlice(a, "}");
+    const file_buf = try testBuffer(a, json.items, n * 4);
+    defer a.free(file_buf);
+
+    var f = try SafeTensorsFile.deserialize(file_buf, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, n), f.tensors.len);
+    for (f.tensors, 0..) |t, i| {
+        try std.testing.expectEqual(i * 4, t.data_offset.start);
+        try std.testing.expectEqual((i + 1) * 4, t.data_offset.end);
+    }
+    const name = try std.fmt.allocPrint(a, "t{d}", .{n - 1});
+    defer a.free(name);
+    const v = try f.get(name);
+    try std.testing.expectEqual(@as(usize, 4), v.data.len);
+}
+
+test "serialize sorts large unordered tensor list" {
+    const a = std.testing.allocator;
+    const n = 100; // > stack_order capacity, exercises heap index path + pdq
+    const shape = [_]usize{1};
+    var name_bufs: [n][5]u8 = undefined;
+    var names: [n][]const u8 = undefined;
+    const stride = 8;
+    const payloads = try a.alignedAlloc(u8, .@"8", n * stride);
+    defer a.free(payloads);
+    var backing: [n]Tensor = undefined;
+    for (0..n) |i| {
+        names[i] = try std.fmt.bufPrint(&name_bufs[i], "t{d:0>4}", .{n - 1 - i});
+        const dt: Dtype = if (i % 2 == 0) .f64 else .u8;
+        const len = dt.size();
+        const off = i * stride;
+        @memset(payloads[off .. off + len], @intCast(i + 1));
+        backing[i] = .{
+            .name = names[i],
+            .dtype = dt,
+            .shape = &shape,
+            .data = @alignCast(payloads[off .. off + len]),
+        };
+    }
+    const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
+    const bytes = try serializeTensors(tensors, a);
+    defer a.free(bytes);
+
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, n), f.tensors.len);
+    if (build_options.enable_sort) {
+        // All f64 tensors come first, sorted by name; then u8 by name.
+        try std.testing.expectEqualStrings("t0001", f.tensors[0].name);
+        try std.testing.expectEqualStrings("t0099", f.tensors[n / 2 - 1].name);
+        try std.testing.expectEqualStrings("t0000", f.tensors[n / 2].name);
+    } else {
+        try std.testing.expectEqualStrings("t0099", f.tensors[0].name);
+        try std.testing.expectEqualStrings("t0098", f.tensors[1].name);
+    }
+    if (build_options.enable_sort) {
+        for (0..n) |i| {
+            const v = try f.get(names[i]);
+            const len = backing[i].dtype.size();
+            const expected: []const u8 = payloads[i * stride .. i * stride + len];
+            try std.testing.expectEqualSlices(u8, expected, v.data);
+        }
+    } else {
+        // Without sorting, 1-byte tensors between F64 tensors break alignment.
+        const first = try f.get(names[0]); // at offset 0, still aligned
+        try std.testing.expectEqualSlices(u8, payloads[0..8], first.data);
+        try std.testing.expectError(Error.UnalignedTensor, f.get(names[2]));
+    }
 }
 
 test "serialize writes output in a single allocation" {
