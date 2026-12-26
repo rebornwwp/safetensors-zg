@@ -264,11 +264,6 @@ pub const TensorInfo = struct {
         start: usize,
         end: usize,
     },
-
-    pub fn deinit(self: *const TensorInfo, allocator: std.mem.Allocator) void {
-        allocator.free(self.name);
-        allocator.free(self.shape);
-    }
 };
 
 /// View into a tensor (after loading)
@@ -278,18 +273,17 @@ pub const TensorView = struct {
 };
 
 /// SafeTensors container representing a loaded file.
+/// All parsed metadata (names, shapes, tensor list) is owned by `arena`;
+/// `raw_data` borrows the caller's buffer and is never freed by `deinit`.
 pub const SafeTensorsFile = struct {
     const Self = @This();
-    allocator: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
     header_size: usize,
     tensors: []TensorInfo,
     raw_data: []const u8,
 
     pub fn deinit(self: *Self) void {
-        for (self.tensors) |*tensor| {
-            tensor.deinit(self.allocator);
-        }
-        self.allocator.free(self.tensors);
+        self.arena.deinit();
     }
 
     /// Get a tensor by name, errors if not found.
@@ -325,11 +319,13 @@ pub const SafeTensorsFile = struct {
         // Calculate padded header size (data starts at 8-byte aligned boundary)
         const padded_header_size = (header_size + 7) & ~(@as(usize, 7));
 
-        const tensors = try parseHeader(data[8..header_end], allocator);
-        errdefer {
-            for (tensors) |*t| t.deinit(allocator);
-            allocator.free(tensors);
-        }
+        // A single arena owns all parsed metadata, so both successful and
+        // error paths release everything with one deinit.
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        const tensors = try parseHeader(data[8..header_end], a);
 
         // Validate the data section like the official implementation:
         // tensors (sorted by offset) must be contiguous, each span must match
@@ -357,7 +353,7 @@ pub const SafeTensorsFile = struct {
         if (expected_start != data_section_len) return Error.IncompleteBuffer;
 
         return Self{
-            .allocator = allocator,
+            .arena = arena,
             .header_size = padded_header_size,
             .tensors = tensors,
             .raw_data = data,
@@ -368,10 +364,6 @@ pub const SafeTensorsFile = struct {
 /// Parses JSON header from a slice into tensor metadata
 fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
     var tensors = std.ArrayList(TensorInfo).empty;
-    errdefer {
-        for (tensors.items) |*t| t.deinit(allocator);
-        tensors.deinit(allocator);
-    }
 
     var scanner = JsonScanner.init(json);
     try scanner.expectToken(.ObjectBegin);
@@ -407,8 +399,6 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
         var dtype: ?Dtype = null;
         var shape: ?[]usize = null;
-        // On error before ownership moves into `tensors`, free the shape slice.
-        errdefer if (shape) |s| allocator.free(s);
         var start_offset: ?usize = null;
         var end_offset: ?usize = null;
 
@@ -434,7 +424,6 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
                 // Count and parse dims
                 var dimensions = std.ArrayList(usize).empty;
-                defer dimensions.deinit(allocator);
                 if (try scanner.peek() != .ArrayEnd) { // array isnt empty
                     while (true) {
                         const dim_token = try scanner.nextToken();
@@ -488,23 +477,17 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
         }
         if (start_offset.? > end_offset.?) return Error.InvalidOffset;
 
-        // Create tensor info; name dupe and append are the only fallible steps
-        // here, so a block-scoped errdefer covers the name without risking a
-        // double free once the info is owned by `tensors`.
-        {
-            const owned_name = try unescapeDupe(allocator, tensor_name);
-            errdefer allocator.free(owned_name);
-            try tensors.append(allocator, TensorInfo{
-                .name = owned_name,
-                .dtype = dtype.?,
-                .shape = shape.?, // Already owned
-                .data_offset = .{
-                    .start = start_offset.?,
-                    .end = end_offset.?,
-                },
-            });
-        }
-        shape = null; // ownership moved into tensors
+        // All allocations come from the caller-provided arena, so no
+        // per-field errdefer is needed.
+        try tensors.append(allocator, TensorInfo{
+            .name = try unescapeDupe(allocator, tensor_name),
+            .dtype = dtype.?,
+            .shape = shape.?,
+            .data_offset = .{
+                .start = start_offset.?,
+                .end = end_offset.?,
+            },
+        });
 
         if (try scanner.peek() == .Comma) {
             _ = try scanner.nextToken(); // consume ','
@@ -552,7 +535,6 @@ fn unescapeDupe(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     if (std.mem.indexOfScalar(u8, raw, '\\') == null) return allocator.dupe(u8, raw);
 
     var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i < raw.len) {
         const c = raw[i];
@@ -831,6 +813,71 @@ fn testBuffer(allocator: std.mem.Allocator, header: []const u8, data_len: usize)
     if (padded > header.len) @memset(buf[8 + header.len .. 8 + padded], ' ');
     @memset(buf[8 + padded ..], 0);
     return buf;
+}
+
+/// Wraps an allocator to count backend allocation calls in tests.
+const CountingAllocator = struct {
+    child: std.mem.Allocator,
+    count: usize = 0,
+
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.count += 1;
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "deserialize allocates metadata from a single arena" {
+    const a = std.testing.allocator;
+    const n = 300;
+    var json = std.ArrayList(u8).empty;
+    defer json.deinit(a);
+    try json.appendSlice(a, "{");
+    var entry_buf: [128]u8 = undefined;
+    for (0..n) |i| {
+        if (i != 0) try json.appendSlice(a, ",");
+        const entry = try std.fmt.bufPrint(&entry_buf, "\"t{d}\":{{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[{d},{d}]}}", .{ i, i, i + 1 });
+        try json.appendSlice(a, entry);
+    }
+    try json.appendSlice(a, "}");
+    const buf = try testBuffer(a, json.items, n);
+    defer a.free(buf);
+
+    var counter = CountingAllocator{ .child = a };
+    var f = try SafeTensorsFile.deserialize(buf, counter.allocator());
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, n), f.tensors.len);
+    try std.testing.expectEqualSlices(u8, "t299", f.tensors[n - 1].name);
+    // 300 tensors previously required ~601 backend allocations (one per name
+    // and shape, plus list growth); with an arena it is a constant handful.
+    try std.testing.expect(counter.count <= 6);
 }
 
 test "serialize one caller-owned tensor" {
