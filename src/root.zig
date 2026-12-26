@@ -312,7 +312,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
     var scanner = JsonScanner.init(json);
     try scanner.expectToken(.ObjectBegin);
     while (true) {
-        if (scanner.peek() == .ObjectEnd) {
+        if (try scanner.peek() == .ObjectEnd) {
             _ = try scanner.nextToken(); // consume '}'
             break;
         }
@@ -325,9 +325,9 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
             try scanner.expectToken(.Colon);
             try scanner.skipValue();
 
-            if (scanner.peek() == .Comma) {
+            if (try scanner.peek() == .Comma) {
                 _ = try scanner.nextToken(); // consume ','
-            } else if (scanner.peek() == .ObjectEnd) {
+            } else if (try scanner.peek() == .ObjectEnd) {
                 _ = try scanner.nextToken(); // consume '}'
                 break;
             } else {
@@ -348,7 +348,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
         // Parse tensor properties
         while (true) {
-            if (scanner.peek() == .ObjectEnd) {
+            if (try scanner.peek() == .ObjectEnd) {
                 _ = try scanner.nextToken(); // consume '}'
                 break;
             }
@@ -369,7 +369,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
                 // Count and parse dims
                 var dimensions = std.ArrayList(usize).empty;
                 defer dimensions.deinit(allocator);
-                if (scanner.peek() != .ArrayEnd) { // array isnt empty
+                if (try scanner.peek() != .ArrayEnd) { // array isnt empty
                     while (true) {
                         const dim_token = try scanner.nextToken();
                         if (dim_token != .Number) return Error.InvalidHeader;
@@ -377,7 +377,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
                         // NOTE: while the parser supports scientific notation, this wont.
                         try dimensions.append(allocator, try std.fmt.parseInt(usize, scanner.tokenString(), 10));
 
-                        if (scanner.peek() == .ArrayEnd) {
+                        if (try scanner.peek() == .ArrayEnd) {
                             _ = try scanner.nextToken(); // consume ']'
                             break;
                         }
@@ -409,9 +409,9 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
             }
 
             // valid to find either a comma or end of object, I think?
-            if (scanner.peek() == .Comma) {
+            if (try scanner.peek() == .Comma) {
                 _ = try scanner.nextToken(); // consume ','
-            } else if (scanner.peek() != .ObjectEnd) {
+            } else if (try scanner.peek() != .ObjectEnd) {
                 return Error.InvalidHeader;
             }
         }
@@ -432,15 +432,17 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
             },
         });
 
-        if (scanner.peek() == .Comma) {
+        if (try scanner.peek() == .Comma) {
             _ = try scanner.nextToken(); // consume ','
-        } else if (scanner.peek() == .ObjectEnd) {
+        } else if (try scanner.peek() == .ObjectEnd) {
             _ = try scanner.nextToken(); // consume '}'
             break;
         } else {
             return Error.InvalidHeader;
         }
     }
+    // Reject trailing garbage after the closing brace (serde_json does the same).
+    try scanner.expectToken(.End);
     if (build_options.enable_sort) {
         std.sort.insertion(TensorInfo, tensors.items, {}, struct {
             fn lessThan(_: void, a: TensorInfo, b: TensorInfo) bool {
@@ -484,7 +486,7 @@ const JsonScanner = struct {
         };
     }
 
-    fn peek(self: *@This()) TokenType {
+    fn peek(self: *@This()) !TokenType {
         self.skipWhitespace();
         if (self.pos >= self.input.len) return .End;
 
@@ -497,13 +499,13 @@ const JsonScanner = struct {
             ',' => .Comma,
             '"' => .String,
             't' => if (self.pos + 3 < self.input.len and
-                std.mem.eql(u8, self.input[self.pos .. self.pos + 4], "true")) .True else @panic("InvalidHeader"), // return Error.InvalidHeader,
+                std.mem.eql(u8, self.input[self.pos .. self.pos + 4], "true")) .True else Error.InvalidHeader,
             'f' => if (self.pos + 4 < self.input.len and
-                std.mem.eql(u8, self.input[self.pos .. self.pos + 5], "false")) .False else @panic("InvalidHeader"),
+                std.mem.eql(u8, self.input[self.pos .. self.pos + 5], "false")) .False else Error.InvalidHeader,
             'n' => if (self.pos + 3 < self.input.len and
-                std.mem.eql(u8, self.input[self.pos .. self.pos + 4], "null")) .Null else @panic("InvalidHeader"),
+                std.mem.eql(u8, self.input[self.pos .. self.pos + 4], "null")) .Null else Error.InvalidHeader,
             '0'...'9', '-' => .Number,
-            else => @panic("InvalidHeader"), // return Error.InvalidHeader,
+            else => Error.InvalidHeader,
         };
     }
 
@@ -643,7 +645,7 @@ const JsonScanner = struct {
                                 try self.expectToken(.Colon);
                                 try self.skipValue();
 
-                                if (self.peek() == .Comma) {
+                                if (try self.peek() == .Comma) {
                                     _ = try self.nextToken();
                                 }
                             }
@@ -661,7 +663,7 @@ const JsonScanner = struct {
                         .ArrayBegin => depth += 1,
                         .ArrayEnd => depth -= 1,
                         else => {
-                            if (depth == 1 and self.peek() == .Comma) {
+                            if (depth == 1 and try self.peek() == .Comma) {
                                 _ = try self.nextToken();
                             }
                         },
@@ -822,6 +824,20 @@ test "unknown properties are skipped silently" {
     defer f.deinit();
     const v = try f.get("w");
     try std.testing.expectEqual(@as(usize, 3), v.data.len);
+}
+
+test "malformed headers return errors instead of panicking" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "{\"w\":{\"dtype\":\"U8\",!}}", // invalid char where peek() looks
+        "{\"__metadata__\":{\"a\":1 tru}}", // invalid literal where peek() looks
+        "{\"w\":{", // truncated input
+    };
+    for (cases) |header| {
+        const buf = try testBuffer(a, header, 8);
+        defer a.free(buf);
+        try std.testing.expectError(Error.InvalidHeader, SafeTensorsFile.deserialize(buf, a));
+    }
 }
 
 test "deserialize" {
