@@ -4,6 +4,8 @@ const build_options = @import("build_options");
 
 pub const Error = error{
     InvalidHeader,
+    InvalidMetadata,
+    DuplicateTensorName,
     InvalidHeaderSize,
     InvalidHeaderLength,
     InvalidHeaderStart,
@@ -317,7 +319,7 @@ const BumpArena = struct {
         var cur = self.head;
         while (cur) |chunk| {
             const next = chunk.next;
-            const slice: []align(16) u8 = @as([*]align(16) u8, @alignCast(@ptrCast(chunk)))[0..chunk.size];
+            const slice: []align(16) u8 = @as([*]align(16) u8, @ptrCast(@alignCast(chunk)))[0..chunk.size];
             self.child.free(slice);
             cur = next;
         }
@@ -408,32 +410,30 @@ pub const SafeTensorsFile = struct {
     arena: BumpArena,
     header_size: usize,
     tensors: []TensorInfo,
+    /// name -> index into `tensors`, owned by `arena`; also enforces unique keys.
+    index: std.StringArrayHashMapUnmanaged(usize),
     raw_data: []const u8,
 
     pub fn deinit(self: *Self) void {
         self.arena.deinit();
     }
 
-    /// Get a tensor by name, errors if not found.
+    /// Get a tensor by name in O(1), errors if not found.
     pub fn get(self: Self, name: []const u8) !TensorView {
-        for (self.tensors) |info| {
-            if (std.mem.eql(u8, info.name, name)) {
-                const start = info.data_offset.start + 8 + self.header_size;
-                const end = info.data_offset.end + 8 + self.header_size;
-                if (end > self.raw_data.len) return Error.IncompleteBuffer;
+        const info = self.tensors[self.index.get(name) orelse return Error.TensorNotFound];
+        const start = info.data_offset.start + 8 + self.header_size;
+        const end = info.data_offset.end + 8 + self.header_size;
+        if (end > self.raw_data.len) return Error.IncompleteBuffer;
 
-                // The spec requires alignment to the dtype's own size
-                // (e.g. 4 for F32), not to 8 bytes for every dtype.
-                const data_start_addr = @intFromPtr(self.raw_data.ptr) + start;
-                if (data_start_addr % info.dtype.size() != 0) return Error.UnalignedTensor;
+        // The spec requires alignment to the dtype's own size
+        // (e.g. 4 for F32), not to 8 bytes for every dtype.
+        const data_start_addr = @intFromPtr(self.raw_data.ptr) + start;
+        if (data_start_addr % info.dtype.size() != 0) return Error.UnalignedTensor;
 
-                return TensorView{
-                    .info = info,
-                    .data = self.raw_data[start..end],
-                };
-            }
-        }
-        return Error.TensorNotFound;
+        return TensorView{
+            .info = info,
+            .data = self.raw_data[start..end],
+        };
     }
 
     /// Deserialize a SafeTensors file from a byte buffer.
@@ -454,6 +454,15 @@ pub const SafeTensorsFile = struct {
         const a = arena.allocator();
 
         const tensors = try parseHeader(data[8..header_end], a);
+
+        // Build the name index once; this also rejects duplicate tensor keys
+        // as required by the spec (official UniqueMap).
+        var index = std.StringArrayHashMapUnmanaged(usize).empty;
+        for (tensors, 0..) |t, i| {
+            const gop = try index.getOrPut(a, t.name);
+            if (gop.found_existing) return Error.DuplicateTensorName;
+            gop.value_ptr.* = i;
+        }
 
         // Validate the data section like the official implementation:
         // tensors (sorted by offset) must be contiguous, each span must match
@@ -484,6 +493,7 @@ pub const SafeTensorsFile = struct {
             .arena = arena,
             .header_size = padded_header_size,
             .tensors = tensors,
+            .index = index,
             .raw_data = data,
         };
     }
@@ -492,6 +502,7 @@ pub const SafeTensorsFile = struct {
 /// Parses JSON header from a slice into tensor metadata
 fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
     var tensors = std.ArrayList(TensorInfo).empty;
+    var seen_metadata = false;
 
     var scanner = JsonScanner.init(json);
     try scanner.expectToken(.ObjectBegin);
@@ -503,119 +514,134 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
         const token = try scanner.nextToken();
         if (token != .String) return Error.InvalidHeader;
-        const tensor_name = scanner.tokenString();
+        const tensor_name = try unescapeDupe(allocator, scanner.tokenString());
+        try scanner.expectToken(.Colon);
 
         if (std.mem.eql(u8, tensor_name, "__metadata__")) {
-            try scanner.expectToken(.Colon);
-            try scanner.skipValue();
-
-            if (try scanner.peek() == .Comma) {
-                _ = try scanner.nextToken(); // consume ','
-            } else if (try scanner.peek() == .ObjectEnd) {
-                _ = try scanner.nextToken(); // consume '}'
-                break;
-            } else {
-                return Error.InvalidHeader;
-            }
-
-            continue;
-        }
-
-        // Process tensor entry
-        try scanner.expectToken(.Colon);
-        try scanner.expectToken(.ObjectBegin);
-
-        var dtype: ?Dtype = null;
-        var shape: ?[]usize = null;
-        var start_offset: ?usize = null;
-        var end_offset: ?usize = null;
-
-        // Parse tensor properties
-        while (true) {
-            if (try scanner.peek() == .ObjectEnd) {
-                _ = try scanner.nextToken(); // consume '}'
-                break;
-            }
-
-            const prop_token = try scanner.nextToken();
-            if (prop_token != .String) return Error.InvalidHeader;
-
-            const prop_name = scanner.tokenString();
-            try scanner.expectToken(.Colon);
-
-            if (std.mem.eql(u8, prop_name, "dtype")) {
-                const dtype_token = try scanner.nextToken();
-                if (dtype_token != .String) return Error.InvalidHeader;
-                dtype = try Dtype.fromString(scanner.tokenString());
-            } else if (std.mem.eql(u8, prop_name, "shape")) {
-                try scanner.expectToken(.ArrayBegin);
-
-                // Count and parse dims
-                var dimensions = std.ArrayList(usize).empty;
-                if (try scanner.peek() != .ArrayEnd) { // array isnt empty
-                    while (true) {
-                        const dim_token = try scanner.nextToken();
-                        if (dim_token != .Number) return Error.InvalidHeader;
-
-                        // NOTE: while the parser supports scientific notation, this wont.
-                        try dimensions.append(allocator, try std.fmt.parseInt(usize, scanner.tokenString(), 10));
-
-                        if (try scanner.peek() == .ArrayEnd) {
-                            _ = try scanner.nextToken(); // consume ']'
-                            break;
-                        }
-
-                        try scanner.expectToken(.Comma);
-                    }
-                } else {
-                    _ = try scanner.nextToken(); // consume ']'
+            // Spec: a free-form string-to-string map; no other JSON values or
+            // duplicate keys are allowed, and the key itself must be unique.
+            if (seen_metadata) return Error.InvalidMetadata;
+            seen_metadata = true;
+            try scanner.expectToken(.ObjectBegin);
+            var meta_keys = std.StringArrayHashMapUnmanaged(void).empty;
+            while (true) {
+                if (try scanner.peek() == .ObjectEnd) {
+                    _ = try scanner.nextToken(); // consume '}'
+                    break;
                 }
-                shape = try dimensions.toOwnedSlice(allocator);
-            } else if (std.mem.eql(u8, prop_name, "data_offsets")) {
-                try scanner.expectToken(.ArrayBegin);
+                const key_token = try scanner.nextToken();
+                if (key_token != .String) return Error.InvalidMetadata;
+                const key = try unescapeDupe(allocator, scanner.tokenString());
+                try scanner.expectToken(.Colon);
+                if (try scanner.nextToken() != .String) return Error.InvalidMetadata;
+                const gop = try meta_keys.getOrPut(allocator, key);
+                if (gop.found_existing) return Error.InvalidMetadata;
+                gop.value_ptr.* = {};
+                if (try scanner.peek() == .Comma) {
+                    _ = try scanner.nextToken();
+                } else if (try scanner.peek() == .ObjectEnd) {
+                    _ = try scanner.nextToken();
+                    break;
+                } else {
+                    return Error.InvalidMetadata;
+                }
+            }
+        } else {
+            // Process tensor entry
+            try scanner.expectToken(.ObjectBegin);
 
-                // Get start offset
-                const start_token = try scanner.nextToken();
-                if (start_token != .Number) return Error.InvalidHeader;
-                start_offset = try std.fmt.parseInt(usize, scanner.tokenString(), 10);
+            var dtype: ?Dtype = null;
+            var shape: ?[]usize = null;
+            var start_offset: ?usize = null;
+            var end_offset: ?usize = null;
 
-                try scanner.expectToken(.Comma);
+            // Parse tensor properties
+            while (true) {
+                if (try scanner.peek() == .ObjectEnd) {
+                    _ = try scanner.nextToken(); // consume '}'
+                    break;
+                }
 
-                // Get end offset
-                const end_token = try scanner.nextToken();
-                if (end_token != .Number) return Error.InvalidHeader;
-                end_offset = try std.fmt.parseInt(usize, scanner.tokenString(), 10);
+                const prop_token = try scanner.nextToken();
+                if (prop_token != .String) return Error.InvalidHeader;
 
-                try scanner.expectToken(.ArrayEnd);
-            } else { // unknown prop: skip its value
-                try scanner.skipValue();
+                const prop_name = scanner.tokenString();
+                try scanner.expectToken(.Colon);
+
+                if (std.mem.eql(u8, prop_name, "dtype")) {
+                    const dtype_token = try scanner.nextToken();
+                    if (dtype_token != .String) return Error.InvalidHeader;
+                    dtype = try Dtype.fromString(scanner.tokenString());
+                } else if (std.mem.eql(u8, prop_name, "shape")) {
+                    try scanner.expectToken(.ArrayBegin);
+
+                    // Count and parse dims
+                    var dimensions = std.ArrayList(usize).empty;
+                    if (try scanner.peek() != .ArrayEnd) { // array isnt empty
+                        while (true) {
+                            const dim_token = try scanner.nextToken();
+                            if (dim_token != .Number) return Error.InvalidHeader;
+
+                            // NOTE: while the parser supports scientific notation, this wont.
+                            try dimensions.append(allocator, try std.fmt.parseInt(usize, scanner.tokenString(), 10));
+
+                            if (try scanner.peek() == .ArrayEnd) {
+                                _ = try scanner.nextToken(); // consume ']'
+                                break;
+                            }
+
+                            try scanner.expectToken(.Comma);
+                        }
+                    } else {
+                        _ = try scanner.nextToken(); // consume ']'
+                    }
+                    shape = try dimensions.toOwnedSlice(allocator);
+                } else if (std.mem.eql(u8, prop_name, "data_offsets")) {
+                    try scanner.expectToken(.ArrayBegin);
+
+                    // Get start offset
+                    const start_token = try scanner.nextToken();
+                    if (start_token != .Number) return Error.InvalidHeader;
+                    start_offset = try std.fmt.parseInt(usize, scanner.tokenString(), 10);
+
+                    try scanner.expectToken(.Comma);
+
+                    // Get end offset
+                    const end_token = try scanner.nextToken();
+                    if (end_token != .Number) return Error.InvalidHeader;
+                    end_offset = try std.fmt.parseInt(usize, scanner.tokenString(), 10);
+
+                    try scanner.expectToken(.ArrayEnd);
+                } else { // unknown prop: skip its value
+                    try scanner.skipValue();
+                }
+
+                // valid to find either a comma or end of object, I think?
+                if (try scanner.peek() == .Comma) {
+                    _ = try scanner.nextToken(); // consume ','
+                } else if (try scanner.peek() != .ObjectEnd) {
+                    return Error.InvalidHeader;
+                }
             }
 
-            // valid to find either a comma or end of object, I think?
-            if (try scanner.peek() == .Comma) {
-                _ = try scanner.nextToken(); // consume ','
-            } else if (try scanner.peek() != .ObjectEnd) {
+            // Validate tensor info
+            if (dtype == null or shape == null or start_offset == null or end_offset == null) {
                 return Error.InvalidHeader;
             }
-        }
+            if (start_offset.? > end_offset.?) return Error.InvalidOffset;
 
-        // Validate tensor info
-        if (dtype == null or shape == null or start_offset == null or end_offset == null) {
-            return Error.InvalidHeader;
+            // All allocations come from the caller-provided arena, so no
+            // per-field errdefer is needed.
+            try tensors.append(allocator, TensorInfo{
+                .name = tensor_name,
+                .dtype = dtype.?,
+                .shape = shape.?,
+                .data_offset = .{
+                    .start = start_offset.?,
+                    .end = end_offset.?,
+                },
+            });
         }
-        if (start_offset.? > end_offset.?) return Error.InvalidOffset;
-
-        // All allocations come from the caller-provided arena, so no
-        // per-field errdefer is needed.
-        try tensors.append(allocator, TensorInfo{
-            .name = try unescapeDupe(allocator, tensor_name),
-            .dtype = dtype.?,
-            .shape = shape.?,
-            .data_offset = .{
-                .start = start_offset.?,
-                .end = end_offset.?,
-            },
-        });
 
         if (try scanner.peek() == .Comma) {
             _ = try scanner.nextToken(); // consume ','
@@ -1307,7 +1333,7 @@ test "malformed headers return errors instead of panicking" {
     const a = std.testing.allocator;
     const cases = [_][]const u8{
         "{\"w\":{\"dtype\":\"U8\",!}}", // invalid char where peek() looks
-        "{\"__metadata__\":{\"a\":1 tru}}", // invalid literal where peek() looks
+        "{\"w\":{\"dtype\":\"U8\",tru}}", // invalid literal where peek() looks
         "{\"w\":{", // truncated input
         "{\"w\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}} trailing", // garbage after object
     };
@@ -1528,4 +1554,94 @@ test "deserialize" {
     const tensor = try tensors.get("weights");
     try std.testing.expectEqual(tensor.info.dtype, .f32);
     try std.testing.expectEqualSlices(usize, &[_]usize{ 2, 2 }, tensor.info.shape);
+}
+
+test "__metadata__ accepts a string-to-string map" {
+    const a = std.testing.allocator;
+    const header = "{\"__metadata__\":{\"format\":\"pt\",\"a\\\"b\":\"c\\nd\"},\"w\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}";
+    const buf = try testBuffer(a, header, 3);
+    defer a.free(buf);
+
+    var f = try SafeTensorsFile.deserialize(buf, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 1), f.tensors.len);
+    const v = try f.get("w");
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, v.data);
+    try std.testing.expectError(Error.TensorNotFound, f.get("__metadata__"));
+}
+
+test "__metadata__ rejects invalid values and duplicate keys" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "{\"__metadata__\":{\"a\":1},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+        "{\"__metadata__\":{\"a\":true},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+        "{\"__metadata__\":{\"a\":null},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+        "{\"__metadata__\":{\"a\":[\"x\"]},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+        "{\"__metadata__\":{\"a\":{\"b\":\"c\"}},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+        "{\"__metadata__\":{\"a\":\"1\",\"a\":\"2\"},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+        "{\"__metadata__\":{\"a\":\"1\"},\"__metadata__\":{\"b\":\"2\"},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+    };
+    for (cases) |header| {
+        const buf = try testBuffer(a, header, 1);
+        defer a.free(buf);
+        try std.testing.expectError(Error.InvalidMetadata, SafeTensorsFile.deserialize(buf, a));
+    }
+}
+
+test "duplicate tensor names are rejected" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}",
+        // Escaped key decodes to the same name -> still a duplicate.
+        "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\"\\u0077\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}",
+    };
+    for (cases) |header| {
+        const buf = try testBuffer(a, header, 2);
+        defer a.free(buf);
+        try std.testing.expectError(Error.DuplicateTensorName, SafeTensorsFile.deserialize(buf, a));
+    }
+}
+
+test "all supported dtypes roundtrip" {
+    const a = std.testing.allocator;
+    const all = [_]Dtype{
+        .bool, .u8,  .i8,  .f8_e5m2, .f8_e4m3,
+        .i16,  .u16, .f16, .bf16,    .i32,
+        .u32,  .f32, .f64, .i64,     .u64,
+    };
+    for (all) |dtype| {
+        try std.testing.expectEqual(dtype, try Dtype.fromString(dtype.toString()));
+    }
+    // Newer official dtypes are intentionally not supported yet (see docs/dtypes.md).
+    for ([_][]const u8{ "F4", "F6_E2M3", "F6_E3M2", "F8_E8M0", "F8_E4M3FNUZ", "F8_E5M2FNUZ", "C64" }) |name| {
+        try std.testing.expectError(Error.UnsupportedDtype, Dtype.fromString(name));
+    }
+
+    // Serialize one 8-byte tensor of every dtype and read them all back by name.
+    // 8-byte spans keep every offset aligned to its dtype size (the serializer
+    // sorts by descending alignment but does not pad between tensors).
+    var data: [8]u8 align(8) = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var backing: [all.len]Tensor = undefined;
+    var shapes: [all.len][1]usize = undefined;
+    for (all, 0..) |dtype, i| {
+        shapes[i] = .{8 / dtype.size()};
+        backing[i] = .{
+            .name = dtype.toString(),
+            .dtype = dtype,
+            .shape = &shapes[i],
+            .data = &data,
+        };
+    }
+    const list = std.ArrayList(Tensor).fromOwnedSlice(&backing);
+    const bytes = try serializeTensors(list, a);
+    defer a.free(bytes);
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    try std.testing.expectEqual(all.len, f.index.count());
+    for (all) |dtype| {
+        const v = try f.get(dtype.toString());
+        try std.testing.expectEqual(dtype, v.info.dtype);
+        try std.testing.expectEqualSlices(u8, &data, v.data);
+    }
+    try std.testing.expectError(Error.TensorNotFound, f.get("nonexistent"));
 }
