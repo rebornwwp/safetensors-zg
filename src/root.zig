@@ -182,10 +182,27 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
 
         const end_offset = offset + tensor.data.len;
 
-        // tensor name
+        // tensor name (JSON-escaped)
         try writer.writeAll("\"");
         if (tensor.name.len == 0) return Error.InvalidTensorShape;
-        try writer.writeAll(tensor.name);
+        for (tensor.name) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x08 => try writer.writeAll("\\b"),
+                0x0C => try writer.writeAll("\\f"),
+                else => {
+                    if (c < 0x20) {
+                        try writer.print("\\u{x:0>4}", .{c});
+                    } else {
+                        try writer.writeByte(c);
+                    }
+                },
+            }
+        }
         try writer.writeAll("\":{");
 
         // dtype
@@ -444,7 +461,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
         // here, so a block-scoped errdefer covers the name without risking a
         // double free once the info is owned by `tensors`.
         {
-            const owned_name = try allocator.dupe(u8, tensor_name);
+            const owned_name = try unescapeDupe(allocator, tensor_name);
             errdefer allocator.free(owned_name);
             try tensors.append(allocator, TensorInfo{
                 .name = owned_name,
@@ -481,6 +498,73 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
 /// For Zigrad's style convention
 pub const parse_header = parseHeader;
+
+/// Parse exactly 4 hex digits at `start` into a u16.
+fn parseHex4(raw: []const u8, start: usize) !u16 {
+    if (start + 4 > raw.len) return Error.InvalidHeader;
+    var v: u16 = 0;
+    for (raw[start .. start + 4]) |c| {
+        const d: u16 = switch (c) {
+            '0'...'9' => c - '0',
+            'a'...'f' => c - 'a' + 10,
+            'A'...'F' => c - 'A' + 10,
+            else => return Error.InvalidHeader,
+        };
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+/// Duplicate a raw JSON string token, decoding escapes (\" \\ \/ \b \f \n \r \t
+/// and \uXXXX incl. UTF-16 surrogate pairs). Fast path: no backslash at all.
+fn unescapeDupe(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    if (std.mem.indexOfScalar(u8, raw, '\\') == null) return allocator.dupe(u8, raw);
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < raw.len) {
+        const c = raw[i];
+        if (c != '\\') {
+            try out.append(allocator, c);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (i >= raw.len) return Error.InvalidHeader;
+        switch (raw[i]) {
+            '"' => try out.append(allocator, '"'),
+            '\\' => try out.append(allocator, '\\'),
+            '/' => try out.append(allocator, '/'),
+            'b' => try out.append(allocator, 0x08),
+            'f' => try out.append(allocator, 0x0C),
+            'n' => try out.append(allocator, '\n'),
+            'r' => try out.append(allocator, '\r'),
+            't' => try out.append(allocator, '\t'),
+            'u' => {
+                const hi = try parseHex4(raw, i + 1);
+                i += 4;
+                var codepoint: u21 = hi;
+                if (hi >= 0xD800 and hi <= 0xDBFF) {
+                    // High surrogate: must be followed by \uDC00-\uDFFF.
+                    if (i + 7 > raw.len or raw[i + 1] != '\\' or raw[i + 2] != 'u') return Error.InvalidHeader;
+                    const lo = try parseHex4(raw, i + 3);
+                    if (lo < 0xDC00 or lo > 0xDFFF) return Error.InvalidHeader;
+                    codepoint = 0x10000 + ((@as(u21, hi) - 0xD800) << 10) + (lo - 0xDC00);
+                    i += 6;
+                } else if (hi >= 0xDC00 and hi <= 0xDFFF) {
+                    return Error.InvalidHeader; // lone low surrogate
+                }
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(codepoint, &buf) catch return Error.InvalidHeader;
+                try out.appendSlice(allocator, buf[0..n]);
+            },
+            else => return Error.InvalidHeader,
+        }
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
+}
 
 /// Token types for `JsonScanner`
 const TokenType = enum {
@@ -574,12 +658,18 @@ const JsonScanner = struct {
                     break :blk .Comma;
                 },
                 '"' => {
-                    // Parse string
+                    // Parse string; a quote closes the string only when preceded
+                    // by an even number of backslashes (odd = escaped quote).
                     while (self.pos < self.input.len) {
-                        if (self.input[self.pos] == '"' and self.input[self.pos - 1] != '\\') {
-                            self.pos += 1;
-                            self.token_end = self.pos;
-                            break :blk .String;
+                        if (self.input[self.pos] == '"') {
+                            var bs: usize = 0;
+                            var i = self.pos;
+                            while (i > self.token_start + 1 and self.input[i - 1] == '\\') : (i -= 1) bs += 1;
+                            if (bs % 2 == 0) {
+                                self.pos += 1;
+                                self.token_end = self.pos;
+                                break :blk .String;
+                            }
                         }
                         self.pos += 1;
                     }
@@ -929,6 +1019,57 @@ test "serialize rejects shape product overflow" {
     }};
     const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
     try std.testing.expectError(Error.TensorShapeOverflow, serializeTensors(tensors, a));
+}
+
+test "tensor names with special characters roundtrip" {
+    const a = std.testing.allocator;
+    const names = [_][]const u8{ "a\"b", "a\\b", "a\nb", "a\tb\r", "\x01ctrl", "héllo", "😀" };
+    for (names) |name| {
+        const shape = [_]usize{3};
+        const data: [3]u8 align(8) = .{ 1, 2, 3 };
+        var backing = [_]Tensor{.{ .name = name, .dtype = .u8, .shape = &shape, .data = &data }};
+        const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
+        const bytes = try serializeTensors(tensors, a);
+        defer a.free(bytes);
+        var f = try SafeTensorsFile.deserialize(bytes, a);
+        defer f.deinit();
+        const v = try f.get(name);
+        try std.testing.expectEqualSlices(u8, &data, v.data);
+    }
+}
+
+test "escaped tensor names are decoded on parse" {
+    const a = std.testing.allocator;
+    const Case = struct { header: []const u8, name: []const u8 };
+    const cases = [_]Case{
+        .{ .header = "{\"a\\\\\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}", .name = "a\\" },
+        .{ .header = "{\"q\\\"u\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}", .name = "q\"u" },
+        .{ .header = "{\"\\u0041\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}", .name = "A" },
+        .{ .header = "{\"\\uD83D\\uDE00\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}", .name = "😀" },
+        .{ .header = "{\"a\\nb\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}", .name = "a\nb" },
+    };
+    for (cases) |case| {
+        const buf = try testBuffer(a, case.header, 8);
+        defer a.free(buf);
+        var f = try SafeTensorsFile.deserialize(buf, a);
+        defer f.deinit();
+        _ = try f.get(case.name);
+    }
+}
+
+test "invalid escapes rejected" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "{\"\\uD800\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}", // lone high surrogate
+        "{\"\\uDC00\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}", // lone low surrogate
+        "{\"\\uZZZZ\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}", // bad hex
+        "{\"abc\\\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}", // escaped quote -> unterminated
+    };
+    for (cases) |header| {
+        const buf = try testBuffer(a, header, 8);
+        defer a.free(buf);
+        try std.testing.expectError(Error.InvalidHeader, SafeTensorsFile.deserialize(buf, a));
+    }
 }
 
 test "deserialize" {
