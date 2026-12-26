@@ -243,7 +243,7 @@ pub const TensorInfo = struct {
 /// View into a tensor (after loading)
 pub const TensorView = struct {
     info: TensorInfo,
-    data: []align(8) const u8,
+    data: []const u8,
 };
 
 /// SafeTensors container representing a loaded file.
@@ -252,7 +252,7 @@ pub const SafeTensorsFile = struct {
     allocator: std.mem.Allocator,
     header_size: usize,
     tensors: []TensorInfo,
-    raw_data: []align(8) const u8,
+    raw_data: []const u8,
 
     pub fn deinit(self: *Self) void {
         for (self.tensors) |*tensor| {
@@ -269,13 +269,14 @@ pub const SafeTensorsFile = struct {
                 const end = info.data_offset.end + 8 + self.header_size;
                 if (end > self.raw_data.len) return Error.IncompleteBuffer;
 
-                // Verify alignment
+                // The spec requires alignment to the dtype's own size
+                // (e.g. 4 for F32), not to 8 bytes for every dtype.
                 const data_start_addr = @intFromPtr(self.raw_data.ptr) + start;
-                if (data_start_addr % 8 != 0) return Error.UnalignedTensor;
+                if (data_start_addr % info.dtype.size() != 0) return Error.UnalignedTensor;
 
                 return TensorView{
                     .info = info,
-                    .data = @alignCast(self.raw_data[start..end]),
+                    .data = self.raw_data[start..end],
                 };
             }
         }
@@ -290,10 +291,6 @@ pub const SafeTensorsFile = struct {
         const header_end = 8 + header_size;
         if (header_end > data.len) return Error.BufferTooSmall;
 
-        // Verify the data buffer is 8-byte aligned
-        const data_addr = @intFromPtr(data.ptr);
-        if (data_addr % 8 != 0) return Error.UnalignedTensor;
-
         // Calculate padded header size (data starts at 8-byte aligned boundary)
         const padded_header_size = (header_size + 7) & ~(@as(usize, 7));
 
@@ -302,7 +299,7 @@ pub const SafeTensorsFile = struct {
             .allocator = allocator,
             .header_size = padded_header_size,
             .tensors = tensors,
-            .raw_data = @alignCast(data),
+            .raw_data = data,
         };
     }
 };
@@ -748,6 +745,63 @@ test "all dtypes roundtrip and string dispatch" {
     try testing.expectError(Error.UnsupportedDtype, Dtype.fromString("NOPE"));
     try testing.expectError(Error.UnsupportedDtype, Dtype.fromString("F32X"));
     try testing.expectError(Error.UnsupportedDtype, Dtype.fromString(""));
+}
+
+test "roundtrip odd-length f32 tensors (spec alignment)" {
+    const testing = std.testing;
+    const shape = [_]usize{1};
+    const d1: [4]u8 align(8) = @bitCast(@as(f32, 1.0));
+    const d2: [4]u8 align(8) = @bitCast(@as(f32, 2.0));
+    var backing = [_]Tensor{
+        .{ .name = "a", .dtype = .f32, .shape = &shape, .data = &d1 },
+        .{ .name = "b", .dtype = .f32, .shape = &shape, .data = &d2 },
+    };
+    const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
+    const bytes = try serializeTensors(tensors, testing.allocator);
+    defer testing.allocator.free(bytes);
+    var file = try SafeTensorsFile.deserialize(bytes, testing.allocator);
+    defer file.deinit();
+    // "b" lands at data offset 4, which is spec-legal: F32 only requires
+    // 4-byte alignment, not 8. This used to fail with UnalignedTensor.
+    const va = try file.get("a");
+    const vb = try file.get("b");
+    try testing.expectEqualSlices(u8, &d1, va.data);
+    try testing.expectEqualSlices(u8, &d2, vb.data);
+}
+
+test "get rejects offsets misaligned for the dtype" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const header = "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[1,5]}}";
+    const padded = (header.len + 7) & ~(@as(usize, 7));
+    const buf = try allocator.alignedAlloc(u8, .@"8", 8 + padded + 8);
+    defer allocator.free(buf);
+    std.mem.writeInt(u64, buf[0..8], header.len, .little);
+    @memcpy(buf[8 .. 8 + header.len], header);
+    @memset(buf[8 + header.len .. 8 + padded], ' ');
+    @memset(buf[8 + padded ..], 0);
+    var file = try SafeTensorsFile.deserialize(buf, allocator);
+    defer file.deinit();
+    try testing.expectError(Error.UnalignedTensor, file.get("w"));
+}
+
+test "deserialize accepts unaligned buffer for u8 tensors" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const header = "{\"v\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}";
+    const padded = (header.len + 7) & ~(@as(usize, 7));
+    const file_size = 8 + padded + 3;
+    const backing = try allocator.alloc(u8, file_size + 1);
+    defer allocator.free(backing);
+    const buf = backing[1..]; // deliberately misaligned start
+    std.mem.writeInt(u64, buf[0..8], header.len, .little);
+    @memcpy(buf[8 .. 8 + header.len], header);
+    @memset(buf[8 + header.len .. 8 + padded], ' ');
+    @memcpy(buf[8 + padded ..], &[_]u8{ 1, 2, 3 });
+    var file = try SafeTensorsFile.deserialize(buf, allocator);
+    defer file.deinit();
+    const view = try file.get("v");
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3 }, view.data);
 }
 
 test "deserialize" {
