@@ -131,55 +131,15 @@ pub const Tensor = struct {
     data: []align(8) const u8,
 };
 
-/// Serialize a list of Tensors into a buffer formatted as safetensors.
-/// NOTE: might make more sense to accept a writer here
-pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Allocator) ![]u8 {
-    // Validate inputs before writing anything: data length must match shape
-    // and dtype, and the shape product must not overflow.
-    for (tensors.items) |tensor| {
-        var n: usize = 1;
-        for (tensor.shape) |d| {
-            n = std.math.mul(usize, n, d) catch return Error.TensorShapeOverflow;
-        }
-        const expected = std.math.mul(usize, n, tensor.dtype.size()) catch return Error.TensorShapeOverflow;
-        if (tensor.data.len != expected) return Error.TensorInvalidInfo;
-    }
-
-    const owns_sorted_tensors = build_options.enable_sort and tensors.items.len > 1;
-    const sorted_tensors = blk: {
-        if (owns_sorted_tensors) {
-            const sorted_tensors = try allocator.alloc(Tensor, tensors.items.len);
-            @memcpy(sorted_tensors, tensors.items);
-
-            // Sort by dtype alignment (descending) and then by name as done in the official impl
-            std.sort.insertion(Tensor, sorted_tensors, {}, struct {
-                fn lessThan(_: void, a: Tensor, b: Tensor) bool {
-                    const a_size = a.dtype.size();
-                    const b_size = b.dtype.size();
-                    if (a_size != b_size) {
-                        return a_size > b_size;
-                    }
-                    return std.mem.lessThan(u8, a.name, b.name);
-                }
-            }.lessThan);
-            break :blk sorted_tensors;
-        } else {
-            break :blk tensors.items;
-        }
-    };
-    defer if (owns_sorted_tensors) allocator.free(sorted_tensors);
-
-    // Get offsets for each tensor in the data section
-    // offsets relative to the start of the data section
-    var offset: u64 = 0;
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-    const writer = &aw.writer;
+/// Writes the JSON header for `tensors` in `order` (or natural order if null).
+/// Used twice: once with a discarding writer to compute the exact JSON length,
+/// then directly into the output buffer.
+fn writeHeader(writer: *std.Io.Writer, tensors: []const Tensor, order: ?[]const usize) !void {
     try writer.writeAll("{");
-    var first = true;
-    for (sorted_tensors) |tensor| {
-        if (!first) try writer.writeAll(",");
-        first = false;
+    var offset: usize = 0;
+    for (0..tensors.len) |pos| {
+        const tensor = tensors[if (order) |o| o[pos] else pos];
+        if (pos != 0) try writer.writeAll(",");
 
         const end_offset = offset + tensor.data.len;
 
@@ -223,29 +183,77 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
         offset = end_offset;
     }
     try writer.writeAll("}");
+}
 
-    const header = aw.writer.buffered();
-    // extend length the next align(8) boundary, which will be where data starts
-    const json_len = header.len;
+/// Serialize a list of Tensors into a buffer formatted as safetensors.
+/// The returned buffer is 8-byte aligned so all supported dtype alignments
+/// hold when it is passed to `SafeTensorsFile.deserialize`.
+/// NOTE: might make more sense to accept a writer here
+pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Allocator) ![]align(8) u8 {
+    // Validate inputs before writing anything: data length must match shape
+    // and dtype, and the shape product must not overflow.
+    var total_data_len: usize = 0;
+    for (tensors.items) |tensor| {
+        var n: usize = 1;
+        for (tensor.shape) |d| {
+            n = std.math.mul(usize, n, d) catch return Error.TensorShapeOverflow;
+        }
+        const expected = std.math.mul(usize, n, tensor.dtype.size()) catch return Error.TensorShapeOverflow;
+        if (tensor.data.len != expected) return Error.TensorInvalidInfo;
+        total_data_len += tensor.data.len;
+    }
+
+    // Sort by dtype alignment (descending) and then by name as done in the
+    // official impl. Sort indices rather than copying whole Tensor structs;
+    // small lists use a stack buffer so the common case needs no extra alloc.
+    var stack_order: [64]usize = undefined;
+    var heap_order: ?[]usize = null;
+    defer if (heap_order) |o| allocator.free(o);
+    const order: ?[]usize = if (build_options.enable_sort and tensors.items.len > 1) blk: {
+        const indices = if (tensors.items.len <= stack_order.len)
+            stack_order[0..tensors.items.len]
+        else blk2: {
+            heap_order = try allocator.alloc(usize, tensors.items.len);
+            break :blk2 heap_order.?;
+        };
+        for (0..indices.len) |i| indices[i] = i;
+        std.sort.insertion(usize, indices, tensors.items, struct {
+            fn lessThan(items: []Tensor, a: usize, b: usize) bool {
+                const ta = items[a];
+                const tb = items[b];
+                if (ta.dtype.size() != tb.dtype.size()) {
+                    return ta.dtype.size() > tb.dtype.size();
+                }
+                return std.mem.lessThan(u8, ta.name, tb.name);
+            }
+        }.lessThan);
+        break :blk indices;
+    } else null;
+
+    // Pass 1: count JSON bytes with a stack-buffered discarding writer (no alloc).
+    var discard_buf: [512]u8 = undefined;
+    var counter: std.Io.Writer.Discarding = .init(&discard_buf);
+    try writeHeader(&counter.writer, tensors.items, order);
+    const json_len: usize = @intCast(counter.fullCount());
     if (json_len > MAX_HEADER_SIZE) return Error.HeaderOverflow;
     const padded_len = (json_len + 7) & ~(@as(usize, 7)); // nearest multiple of 8
 
-    // total file size = 8 (header size) + padded header + all tensor data.
-    const totalSize = 8 + padded_len + offset;
-    var out_buffer = try allocator.alloc(u8, totalSize);
+    // Single output allocation: 8 (header size) + padded header + all tensor data.
+    const out_buffer = try allocator.alignedAlloc(u8, .@"8", 8 + padded_len + total_data_len);
 
     // The spec mandates a little-endian u64 header size, independent of host endianness.
     std.mem.writePackedInt(u64, out_buffer[0..8], 0, json_len, .little);
 
-    // Copy header and pad with spaces
-    @memcpy(out_buffer[8 .. 8 + json_len], header);
-    if (padded_len > json_len) {
-        @memset(out_buffer[8 + json_len .. 8 + padded_len], ' ');
-    }
+    // Pass 2: write header directly into the output buffer, then pad with spaces.
+    var fw = std.Io.Writer.fixed(out_buffer[8 .. 8 + padded_len]);
+    try writeHeader(&fw, tensors.items, order);
+    std.debug.assert(fw.end == json_len);
+    @memset(out_buffer[8 + json_len .. 8 + padded_len], ' ');
 
-    // Append tensor data.
+    // Append tensor data in the same order as the header.
     var current_offset: usize = 8 + padded_len;
-    for (sorted_tensors) |tensor| {
+    for (0..tensors.items.len) |pos| {
+        const tensor = tensors.items[if (order) |o| o[pos] else pos];
         @memcpy(out_buffer[current_offset .. current_offset + tensor.data.len], tensor.data);
         current_offset += tensor.data.len;
     }
@@ -878,6 +886,46 @@ test "deserialize allocates metadata from a single arena" {
     // 300 tensors previously required ~601 backend allocations (one per name
     // and shape, plus list growth); with an arena it is a constant handful.
     try std.testing.expect(counter.count <= 6);
+}
+
+test "serialize writes output in a single allocation" {
+    const a = std.testing.allocator;
+    const names = [_][]const u8{ "t9", "t8", "t7", "t6", "t5", "t4", "t3", "t2", "t1", "t0" };
+    const shape = [_]usize{3};
+    // Stride 8 preserves the 8-byte alignment of each payload slice.
+    const stride = 8;
+    const payloads = try a.alignedAlloc(u8, .@"8", names.len * stride);
+    defer a.free(payloads);
+    var backing: [names.len]Tensor = undefined;
+    for (names, 0..) |name, i| {
+        const off = i * stride;
+        @memset(payloads[off .. off + 3], @intCast(i + 1));
+        backing[i] = .{
+            .name = name,
+            .dtype = .u8,
+            .shape = &shape,
+            .data = @alignCast(payloads[off .. off + 3]),
+        };
+    }
+    const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
+
+    var counter = CountingAllocator{ .child = a };
+    const bytes = try serializeTensors(tensors, counter.allocator());
+    defer a.free(bytes);
+    try std.testing.expectEqual(@as(usize, 1), counter.count);
+
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    // Sorting by name puts t0 first; data must follow the sorted order.
+    for (0..names.len) |i| {
+        // `names` is reverse-sorted; t{i} was assigned value (names.len - i).
+        const v_byte: u8 = @intCast(names.len - i);
+        const expected: [3]u8 = .{ v_byte, v_byte, v_byte };
+        const name_buf = try std.fmt.allocPrint(a, "t{d}", .{i});
+        defer a.free(name_buf);
+        const v = try f.get(name_buf);
+        try std.testing.expectEqualSlices(u8, &expected, v.data);
+    }
 }
 
 test "serialize one caller-owned tensor" {
