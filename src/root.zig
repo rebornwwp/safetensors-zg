@@ -294,12 +294,118 @@ pub const TensorView = struct {
     data: []const u8,
 };
 
+/// Single-threaded bump allocator for parsed metadata. All chunks are released
+/// together by `deinit`; individual frees are no-ops. Unlike
+/// `std.heap.ArenaAllocator`, it uses no atomic RMW per allocation — a
+/// `SafeTensorsFile` is owned by one caller and `deinit` is already exclusive.
+const BumpArena = struct {
+    const Chunk = struct {
+        next: ?*Chunk = null,
+        size: usize,
+        used: usize = @sizeOf(Chunk), // byte offset from chunk start
+    };
+
+    child: std.mem.Allocator,
+    head: ?*Chunk = null,
+    next_chunk_size: usize = 16 * 1024,
+
+    fn init(child: std.mem.Allocator) BumpArena {
+        return .{ .child = child };
+    }
+
+    fn deinit(self: *BumpArena) void {
+        var cur = self.head;
+        while (cur) |chunk| {
+            const next = chunk.next;
+            const slice: []align(16) u8 = @as([*]align(16) u8, @alignCast(@ptrCast(chunk)))[0..chunk.size];
+            self.child.free(slice);
+            cur = next;
+        }
+        self.head = null;
+    }
+
+    fn allocator(self: *BumpArena) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = alloc,
+                .resize = resize,
+                .remap = remap,
+                .free = free,
+            },
+        };
+    }
+
+    fn alloc(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+        const self: *BumpArena = @ptrCast(@alignCast(ctx));
+        const align_bytes = alignment.toByteUnits();
+        var prev: ?*Chunk = null;
+        var cur = self.head;
+        while (cur) |chunk| {
+            const base = @intFromPtr(chunk);
+            const start = std.mem.alignForward(usize, base + chunk.used, align_bytes);
+            if (start + n <= base + chunk.size) {
+                chunk.used = (start - base) + n;
+                // Move the active chunk to the front so the hot path stays O(1)
+                // even after an oversized allocation forces us to look further.
+                if (prev) |p| {
+                    p.next = chunk.next;
+                    chunk.next = self.head;
+                    self.head = chunk;
+                }
+                return @ptrFromInt(start);
+            }
+            prev = cur;
+            cur = chunk.next;
+        }
+
+        const payload = @max(self.next_chunk_size, align_bytes + n);
+        self.next_chunk_size = @min(payload * 2, 256 * 1024);
+        const total = @sizeOf(Chunk) + payload;
+        const mem = self.child.alignedAlloc(u8, .@"16", total) catch return null;
+        const chunk: *Chunk = @ptrCast(@alignCast(mem.ptr));
+        chunk.* = .{ .next = self.head, .size = total };
+        self.head = chunk;
+
+        const base = @intFromPtr(chunk);
+        const start = std.mem.alignForward(usize, base + @sizeOf(Chunk), align_bytes);
+        chunk.used = (start - base) + n;
+        return @ptrFromInt(start);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, _: usize) bool {
+        const self: *BumpArena = @ptrCast(@alignCast(ctx));
+        _ = alignment;
+        if (new_len <= memory.len) return true;
+        const mem_start = @intFromPtr(memory.ptr);
+        var cur = self.head;
+        while (cur) |chunk| {
+            const base = @intFromPtr(chunk);
+            if (base + chunk.used == mem_start + memory.len and
+                mem_start + new_len <= base + chunk.size)
+            {
+                chunk.used += new_len - memory.len;
+                return true;
+            }
+            cur = chunk.next;
+        }
+        return false;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        if (resize(ctx, memory, alignment, new_len, ret_addr)) return memory.ptr;
+        return null;
+    }
+
+    fn free(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize) void {}
+};
+
 /// SafeTensors container representing a loaded file.
 /// All parsed metadata (names, shapes, tensor list) is owned by `arena`;
 /// `raw_data` borrows the caller's buffer and is never freed by `deinit`.
 pub const SafeTensorsFile = struct {
     const Self = @This();
-    arena: std.heap.ArenaAllocator,
+    arena: BumpArena,
     header_size: usize,
     tensors: []TensorInfo,
     raw_data: []const u8,
@@ -343,7 +449,7 @@ pub const SafeTensorsFile = struct {
 
         // A single arena owns all parsed metadata, so both successful and
         // error paths release everything with one deinit.
-        var arena = std.heap.ArenaAllocator.init(allocator);
+        var arena = BumpArena.init(allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
 
@@ -874,6 +980,41 @@ const CountingAllocator = struct {
         self.child.rawFree(memory, alignment, ret_addr);
     }
 };
+
+test "bump arena serves aligned allocations from few chunks" {
+    const a = std.testing.allocator;
+    var counter = CountingAllocator{ .child = a };
+    var arena = BumpArena.init(counter.allocator());
+    defer arena.deinit();
+
+    const ba = arena.allocator();
+    const alignments = [_]std.mem.Alignment{ .@"1", .@"2", .@"4", .@"8", .@"16", .@"32", .@"64" };
+    for (0..200) |i| {
+        const alignment = alignments[i % alignments.len];
+        const n = 1 + (i % 37);
+        const mem = (ba.rawAlloc(n, alignment, @returnAddress()) orelse return error.OutOfMemory)[0..n];
+        try std.testing.expectEqual(@as(usize, 0), @intFromPtr(mem.ptr) % alignment.toByteUnits());
+        @memset(mem, @intCast(i & 0xff));
+        try std.testing.expectEqual(@as(u8, @intCast(i & 0xff)), mem[n - 1]);
+    }
+    // Individual frees are no-ops; chunks are only released by deinit.
+    try std.testing.expect(counter.count <= 8);
+}
+
+test "bump arena resizes the most recent allocation in place" {
+    var arena = BumpArena.init(std.testing.allocator);
+    defer arena.deinit();
+    const ba = arena.allocator();
+
+    const mem = try ba.alloc(u8, 16);
+    @memset(mem, 7);
+    try std.testing.expect(ba.resize(mem, 64));
+    for (mem.ptr[0..16]) |byte| try std.testing.expectEqual(@as(u8, 7), byte);
+
+    const mem2 = try ba.alloc(u8, 16);
+    const grown = ba.remap(mem2, 64) orelse return error.OutOfMemory;
+    try std.testing.expectEqual(@intFromPtr(mem2.ptr), @intFromPtr(grown.ptr));
+}
 
 test "deserialize allocates metadata from a single arena" {
     const a = std.testing.allocator;
