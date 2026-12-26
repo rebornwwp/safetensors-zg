@@ -18,6 +18,7 @@ pub const Error = error{
     IncompleteBuffer,
     BufferTooSmall,
     TensorShapeOverflow,
+    TensorInvalidInfo,
     HeaderOverflow,
     MetadataOverflow,
     UnsupportedDtype,
@@ -132,6 +133,17 @@ pub const Tensor = struct {
 /// Serialize a list of Tensors into a buffer formatted as safetensors.
 /// NOTE: might make more sense to accept a writer here
 pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Allocator) ![]u8 {
+    // Validate inputs before writing anything: data length must match shape
+    // and dtype, and the shape product must not overflow.
+    for (tensors.items) |tensor| {
+        var n: usize = 1;
+        for (tensor.shape) |d| {
+            n = std.math.mul(usize, n, d) catch return Error.TensorShapeOverflow;
+        }
+        const expected = std.math.mul(usize, n, tensor.dtype.size()) catch return Error.TensorShapeOverflow;
+        if (tensor.data.len != expected) return Error.TensorInvalidInfo;
+    }
+
     const owns_sorted_tensors = build_options.enable_sort and tensors.items.len > 1;
     const sorted_tensors = blk: {
         if (owns_sorted_tensors) {
@@ -197,6 +209,7 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
     const header = aw.writer.buffered();
     // extend length the next align(8) boundary, which will be where data starts
     const json_len = header.len;
+    if (json_len > MAX_HEADER_SIZE) return Error.HeaderOverflow;
     const padded_len = (json_len + 7) & ~(@as(usize, 7)); // nearest multiple of 8
 
     // total file size = 8 (header size) + padded header + all tensor data.
@@ -425,6 +438,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
         if (dtype == null or shape == null or start_offset == null or end_offset == null) {
             return Error.InvalidHeader;
         }
+        if (start_offset.? > end_offset.?) return Error.InvalidOffset;
 
         // Create tensor info; name dupe and append are the only fallible steps
         // here, so a block-scoped errdefer covers the name without risking a
@@ -878,6 +892,43 @@ test "error paths free already-parsed tensors (no leaks)" {
         try std.testing.expectError(case.err, SafeTensorsFile.deserialize(buf, a));
     }
     // testing.allocator fails the test if any name/shape/list allocation leaks.
+}
+
+test "start greater than end rejected at parse time" {
+    const a = std.testing.allocator;
+    const header = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[16,0]}}";
+    const buf = try testBuffer(a, header, 16);
+    defer a.free(buf);
+    // Used to panic later in get() when slicing raw_data[start..end].
+    try std.testing.expectError(Error.InvalidOffset, SafeTensorsFile.deserialize(buf, a));
+}
+
+test "serialize validates data length against shape and dtype" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{ 2, 2 };
+    const data: [16]u8 align(8) = @splat(0);
+    var backing = [_]Tensor{.{
+        .name = "w",
+        .dtype = .f32,
+        .shape = &shape,
+        .data = data[0..3], // 3 bytes, but 2x2 f32 requires 16
+    }};
+    const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
+    try std.testing.expectError(Error.TensorInvalidInfo, serializeTensors(tensors, a));
+}
+
+test "serialize rejects shape product overflow" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{ std.math.maxInt(usize), 2 };
+    const data: [8]u8 align(8) = @splat(0);
+    var backing = [_]Tensor{.{
+        .name = "w",
+        .dtype = .f32,
+        .shape = &shape,
+        .data = &data,
+    }};
+    const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
+    try std.testing.expectError(Error.TensorShapeOverflow, serializeTensors(tensors, a));
 }
 
 test "deserialize" {
