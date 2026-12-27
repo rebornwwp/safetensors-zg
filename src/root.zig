@@ -223,7 +223,7 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
     // files) and otherwise pdq-sort indices rather than copying Tensor structs;
     // small lists use a stack buffer so no extra allocation is needed.
     var already_sorted = true;
-    if (build_options.enable_sort) {
+    if (build_options.enable_sort and tensors.items.len > 1) {
         for (tensors.items[1..], 0..) |t, i| {
             if (tensorLess(t, tensors.items[i])) {
                 already_sorted = false;
@@ -1210,6 +1210,23 @@ test "serialize one caller-owned tensor" {
     defer file.deinit();
     const view = try file.get("value");
     try testing.expectEqualSlices(u8, &data, view.data);
+}
+
+test "serialize empty tensor list" {
+    const testing = std.testing;
+    // Used to panic in the sortedness check (`items[1..]` on an empty slice).
+    const empty = std.ArrayList(Tensor).empty;
+    const bytes = try serializeTensors(empty, testing.allocator);
+    defer testing.allocator.free(bytes);
+
+    // An empty file is just the size prefix and an empty JSON object header.
+    try testing.expectEqual(@as(usize, 16), bytes.len);
+    try testing.expectEqualSlices(u8, "{}      ", bytes[8..16]);
+
+    var file = try SafeTensorsFile.deserialize(bytes, testing.allocator);
+    defer file.deinit();
+    try testing.expectEqual(@as(usize, 0), file.tensors.len);
+    try testing.expectError(Error.TensorNotFound, file.get("anything"));
 }
 
 test "header size is little-endian per spec" {
