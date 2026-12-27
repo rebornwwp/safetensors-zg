@@ -126,12 +126,11 @@
 
 ## 3. 工程、测试与文档（P2）
 
-### 3.1 benchmark 计时噪声、栈缓冲与对比公平性
-- 位置：`src/benchmark.zig:138, 91, 159`
-- 问题：计时受调度影响，出现 `max=27ms` 这类离群值；1MB 栈上缓冲偏大。
-- 对比公平性：1.8 校验补齐后已重跑基准（Zig 0.17.1，ReleaseFast，10MB）：序列化 avg ≈ 146µs，反序列化 avg ≈ 0.61µs（校验前 ≈ 0.53µs，校验开销 ~15%，仍远快于官方 Rust 的 ~2.55µs）。
-- 建议：增加迭代次数、报告中位数以降低噪声；缩小缓冲或移到堆上；补齐校验后更新 README 基准。
-- 其他小问题：`sum_total` 防优化黑洞用 `std.debug.print("total len: ...")`（`:176`）输出到 stderr，污染基准输出，可改为写入 stdout 或 `std.mem.doNotOptimizeAway`；`min` 初值用 `std.math.maxInt(u63)` 赋给 `u64`（`:87, 155`），语义上应为 `maxInt(u64)`。
+### 3.1 benchmark 计时噪声、栈缓冲与对比公平性【已统一口径 `1e4849c`】
+- 位置：`src/benchmark.zig`
+- 落地：与官方 criterion 的 `b.iter` 严格同口径——两边计时循环均用系统分配器（`c_allocator`），把 `free(bytes)` / `file.deinit()` **计入计时**（对应 Rust 的 `Vec`/`SafeTensors` Drop），用 `std.mem.doNotOptimizeAway` 替代 stderr `debug.print` 防优化黑洞，删除 1MB 栈 `FixedBufferAllocator`；按 1.5s 时间预算采样（上限 2 万 / 5 万样本），报告中位数与样本数；`maxInt(u63)` 改为 `maxInt(u64)`。
+- 调研记录（`/tmp/opencode/ab/fairness.zig`、`fairness_drop.zig`）：旧口径的 retained arena / FBA 与严格 `c_allocator` + 计入释放相比，min 差异仅 ~1µs；之前一次测得反序列化 0.96µs 属单次噪声，多次复跑严格口径为 0.56µs，与 FBA 一致。故此前 ~1.6× / ~2.7× 的结论在严格口径下仍成立（见文末同机三方对照）。
+- 回归测试：`computeStats reports min, median, avg and max` 覆盖 min/median/avg/max/样本数计算。
 
 ### 3.2 API 签名与类型语义
 - 位置：`src/root.zig:129, 280, 226`
@@ -233,6 +232,7 @@ zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 | `0e462d4` (1.9 + 2.4) | `__metadata__ accepts a string-to-string map`：含转义键/值的字符串 map + 1 张量，断言张量可读且 `__metadata__` 不是张量；`__metadata__ rejects invalid values and duplicate keys`：7 个负例（number/bool/null/array/nested object/重复元数据键/重复 `__metadata__`）全部 `InvalidMetadata`；`duplicate tensor names are rejected`：同名与 `"\u0077"` 转义同名均 `DuplicateTensorName`；`all supported dtypes roundtrip`：15 个已支持 dtype 的 `toString`/`fromString`/`size`、拒绝 `F4`/`F6_E2M3`/`F6_E3M2`/`F8_E8M0`/`F8_E4M3FNUZ`/`F8_E5M2FNUZ`/`C64`、15 个 8 字节张量 serialize→deserialize→`get()` 逐项校验、`index.count() == 15`、`TensorNotFound` |
 | `71a0cec` (1.10) | `serialize empty tensor list`：空列表输出 16 字节（N=8 + `"{}"` + 6 空格）、deserialize 0 张量、`TensorNotFound`；修复前 Debug 构建直接 panic |
 | `bad17b9` (1.11) | `serialized files are readable by the official reader layout`：N%8==0、total==8+N+data、padding 全空格、按官方公式 `buf[8+N..]` 取数据；`header size is little-endian per spec` 更新为断言补齐后长度（57→64）；另有库外双向互操作脚本验证（见 1.11） |
+| `1e4849c` (3.1) | `computeStats reports min, median, avg and max`：验证 5 个乱序样本的 min/median/avg/max/samples；benchmark 改为 c_allocator + 释放计入计时 + doNotOptimizeAway + 中位数与样本数 |
 
 ### 2. 项目自带 10MB 基准（5×2MB F32，`ReleaseFast`，5 次 Run）
 
@@ -246,15 +246,19 @@ zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 
 `max` 列频繁出现 200µs–88ms 离群值（OS 调度），故以 `min` 为主要依据；`avg` 参考中位数。
 
-**同机官方 Rust 实测（2026-12-28，USTC 镜像装 rustc/cargo 1.101.0，官方仓库 `8265111`，`cargo bench --bench benchmark`）：**
+**同机官方 Rust 严格对照（2026-12-28，USTC 镜像装 rustc/cargo 1.101.0，官方仓库 `8265111`，`cargo bench --bench benchmark`；与 Zig `1e4849c` 统一口径后交错复跑 3 轮）：**
 
 ```
-Rust (criterion 0.8 [lower, estimate, upper])
-Serialize 10_MB     time:   [190.93 µs 194.70 µs 198.46 µs]
-Deserialize 10_MB   time:   [1.6271 µs 1.6339 µs 1.6418 µs]
+Rust (criterion 0.8 [lower, estimate, upper], 3 轮)
+Serialize 10_MB     time:   [185.83–191.06 µs  189.51–195.01 µs  193.29–198.91 µs]
+Deserialize 10_MB   time:   [1.6725–1.6891 µs  1.6857–1.7034 µs  1.7002–1.7204 µs]
+
+Zig (统一口径，3 轮)
+Serialization:   min 102.4–106.2 µs  median 119.8–122.4 µs  avg 124.1–128.7 µs  (n≈11.7k)
+Deserialization: min 0.531–0.551 µs  median 0.641 µs        avg 0.660–0.677 µs  (n=50000)
 ```
 
-同机对比（Zig min vs Rust criterion lower bound）：序列化 121.7µs vs 190.93µs ≈ **1.57×**；反序列化 0.591µs vs 1.6271µs ≈ **2.75×**。此前「~4x」是跨机估算（拿本库 0.60µs 比原 README 中 Threadripper 上的 2.55µs），实际同机约 2.7×；README 已统一替换为这组同机数据。
+口径统一项：同为系统分配器、释放计入计时、`doNotOptimizeAway`/`black_box`、预热后采样。中位数 vs Rust 估计值：序列化 **~1.6×**、反序列化 **~2.6×**；min vs Rust 下限：~1.8× / ~3.1×。此前「~4x」是跨机估算（拿本库 0.60µs 比原 README 中 Threadripper 上的 2.55µs），README 已统一为这组同机严格数据。
 
 ### 3. 同机 A/B（` /tmp/opencode/ab`，`ReleaseFast`，30 次取 min/avg）
 

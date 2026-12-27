@@ -62,19 +62,19 @@ zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 
 Workload matches the official [benchmark.rs](https://github.com/huggingface/safetensors/blob/7bf65ad7d56be10331dd9c15b67d82d1c5f39cc0/safetensors/benches/benchmark.rs): 5 × 2 MB `F32` tensors (10 MB), 100+ iterations after warmup, times in µs.
 
-**Same-machine head-to-head** (this machine, WSL2 x86_64 / 16 vCPUs; Zig 0.17.1 `-Doptimize=ReleaseFast` vs. official Rust `safetensors` `8265111`, rustc 1.101.0, `cargo bench --bench benchmark`):
+**Same-machine head-to-head** (this machine, WSL2 x86_64 / 16 vCPUs; Zig 0.17.1 `-Doptimize=ReleaseFast` vs. official Rust `safetensors` `8265111`, rustc 1.101.0, `cargo bench --bench benchmark`). Both use the system allocator, include the produced buffer/metadata `free`/`Drop` inside the timed region, prevent dead-code elimination, and warm up before sampling:
 
 ```
-Rust (official impl, criterion 0.8 [lower, estimate, upper])
-Serialize 10_MB       time:   [190.93 µs 194.70 µs 198.46 µs]
-Deserialize 10_MB     time:   [1.6271 µs 1.6339 µs 1.6418 µs]
+Rust (official impl, criterion 0.8 [lower, estimate, upper]; representative of 3 runs)
+Serialize 10_MB       time:   [185.83 µs 189.51 µs 193.29 µs]
+Deserialize 10_MB     time:   [1.6891 µs 1.7034 µs 1.7204 µs]
 
-Zig (ours, HEAD 35fd55e, representative run of 5)
-Serialization:   10_MB [min=121.700, avg=132.071, max=157.979]
-Deserialization: 10_MB [min=0.591,   avg=0.654,   max=0.752]
+Zig (ours, HEAD 1e4849c; median of 3 runs, ~12k / 50k samples each)
+Serialization:   10_MB [min=104.839, median=120.709, avg=126.931, max=1515.697] (n=11813)
+Deserialization: 10_MB [min=0.551,   median=0.641,   avg=0.660,   max=34.385]   (n=50000)
 ```
 
-Across the 5 Zig runs: serialization min 121.7–131.7 µs (median 122.5), avg median 136.2; deserialization min 0.591–1.192 µs (median 0.601), avg median 0.668. `max` values are occasionally skewed by OS scheduling, so `min`/median are the more reliable indicators. Using best-case `min` vs. Rust's criterion lower bound, Zig is **~1.6× faster at serialization** and **~2.7× faster at deserialization** on the same hardware.
+Across 3 interleaved runs: Rust serialize estimate 189.5–195.0 µs, deserialize 1.686–1.703 µs; Zig serialize median 119.8–122.4 µs (min 102.4–106.2), deserialize median 0.641 µs (min 0.531–0.551). Using median vs. Rust's criterion estimate, Zig is **~1.6× faster at serialization** and **~2.6× faster at deserialization** on the same hardware (min vs. lower bound: ~1.8× / ~3.1×). `max` is occasionally skewed by OS scheduling, so `min`/median are the more reliable indicators.
 
 For many small tensors (1000 × 8-byte `F64`, same-machine A/B vs. our pre-optimization baseline `2537a1a`, ReleaseFast): serialization ~3.93 ms → ~75 µs (~53×, from pdq sort + single output allocation + dtype packed-key dispatch); deserialization backend allocations ~3013 → ~16 (single bump arena + name index, O(1) `get()`).
 
@@ -97,7 +97,7 @@ System info:
 ```
 Kernel: 6.6.87.2-microsoft-standard-WSL2
 CPU Arch: x86_64 (16 vCPUs)
-Zig: 0.17.1   HEAD: 35fd55e
+Zig: 0.17.1   HEAD: 1e4849c
 rustc / cargo: 1.101.0   safetensors: 8265111
 ```
 
