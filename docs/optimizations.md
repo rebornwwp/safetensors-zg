@@ -132,20 +132,20 @@
 - 调研记录（`/tmp/opencode/ab/fairness.zig`、`fairness_drop.zig`）：旧口径的 retained arena / FBA 与严格 `c_allocator` + 计入释放相比，min 差异仅 ~1µs；之前一次测得反序列化 0.96µs 属单次噪声，多次复跑严格口径为 0.56µs，与 FBA 一致。故此前 ~1.6× / ~2.7× 的结论在严格口径下仍成立（见文末同机三方对照）。
 - 回归测试：`computeStats reports min, median, avg and max` 覆盖 min/median/avg/max/样本数计算。
 
-### 3.2 API 签名与类型语义
-- 位置：`src/root.zig:129, 280, 226`
-- 问题：`serializeTensors` 接收 `std.ArrayList(Tensor)` 按值传递，实际只需要 `[]const Tensor`；`deserialize` 接收 `[]const u8` 却要求指针 8 字节对齐，签名未体现约束；`data_offset` 使用匿名 struct 类型。
-- 建议：入参改为 `[]const Tensor`；给 `data_offset` 命名类型 `DataOffset`。（原「deserialize 入参改 `[]align(8) const u8`」的建议已随 1.7 修复作废——对齐要求已放宽为按 dtype 检查，不再强制缓冲区对齐。）
-- 另：`serializeTensors` 用 `allocator.alloc(u8, totalSize)`（`:199`），按 Allocator 接口契约只保证 1 字节对齐，而 `deserialize` 要求 8 字节对齐。实测常用分配器（c/page/arena/fixed-buffer）都返回最大对齐所以没出问题，但严谨起见应改用 `allocator.alignedAlloc(u8, .@"8", totalSize)`，保证输出必然可被自己读回。
+### 3.2 API 签名与类型语义【已落地 `1e50f19`】
+- 位置：`src/root.zig:207, 285`、`src/benchmark.zig`、`README.md`
+- 落地：`serializeTensors` 入参由 `std.ArrayList(Tensor)` 按值改为 `[]const Tensor`（`tensorIndexLess` 同步改为 `[]const Tensor`），可直接传 `&tensors` 或 `list.items`；`TensorInfo.data_offset` 的匿名 struct 提升为公开 `DataOffset` 类型；README 快速上手同步简化为数组切片调用。
+- 对齐分配：`serializeTensors` 输出改用 `allocator.alignedAlloc(u8, .@"8", 8 + padded_len + total_data_len)`，已在 `676c839` 落地，保证返回值必然满足 `[]align(8) u8` 契约。（原「deserialize 入参改 `[]align(8) const u8`」的建议随 1.7 修复作废——对齐要求已放宽为按 dtype 检查，不再强制缓冲区对齐。）
+- 回归测试：`serializeTensors accepts a const slice and TensorInfo exposes DataOffset`（直接传 `&tensors` 并断言 `DataOffset` 字段与数据往返）；README 示例单独编译运行验证。
 
-### 3.3 build.zig 冗余与选项
-- 位置：`build.zig:23, 33, 39`
-- 问题：`addImport("build_options", ...)` 在 `safetensors_zg` 模块和 `lib.root_module` 上重复添加。`benchmark` 模块硬编码 `.optimize = .fast`（0.17 中 `.fast` 即原 ReleaseFast），不受 `-Doptimize` 控制——justfile 的基准流程（`-Doptimize=ReleaseFast`）恰好一致所以无实际影响，但想用 `-Doptimize=Debug` 调试 benchmark 时不会生效。另外 `build_options.step.name = "Zigrad build options"`（`:8`）是从 Zigrad 复制来的名字，应改为本项目名。
-- 建议：删除重复导入；确认 benchmark 固定 `.fast` 是否为预期行为，或改为跟随 `optimize` 选项。
+### 3.3 build.zig 冗余与选项【已清理 `1166803`】
+- 位置：`build.zig`
+- 落地：`build_options.step.name` 改为 `safetensors-zg build options`；`build_options_module` 在 `addModule`/`createModule` 时各导入一次，删除 `lib.root_module`、`exe.root_module`、两个测试模块上的 4 次重复 `addImport`；`benchmark` 模块 `.optimize` 由硬编码 `.fast` 改为跟随 `-Doptimize`（`justfile` 的基准流程仍为 `-Doptimize=ReleaseFast`，`-Doptimize=Debug` 现可用于调试 benchmark，实测 Debug 下序列化中位数 ~958µs）。
+- 验证：`zig build test`、`zig build -Denable_sort=false test`、`zig build -Doptimize=ReleaseFast`、`zig build -Doptimize=Debug` 全通过。
 
-### 3.4 测试覆盖不足
-- 位置：`src/root.zig:675-736`（目前仅 2 个测试）
-- 建议补充：多张量 + `enable_sort` 排序、**奇数长度 f32 多张量 roundtrip（1.7 回归）**、`__metadata__` 与未知属性、全部 dtype、损坏 JSON / 非法 token（不 panic）、未对齐输入、`start > end`、转义张量名、固定 little-endian 头部字节、错误路径无泄漏（`std.testing.allocator` 可检测）。
+### 3.4 测试覆盖不足【已完成】
+- 位置：`src/root.zig`（33 个测试）、`src/benchmark.zig`（1 个测试）
+- 已覆盖：多张量 + `enable_sort` 开关、奇数长度 f32 roundtrip（1.7 回归）、`__metadata__` 与未知属性、15 种 dtype、损坏 JSON / 非法 token、未对齐输入、`start > end`、转义张量名、固定 little-endian 头部字节、重复名、错误路径无泄漏，以及 benchmark 统计函数与 const-slice/`DataOffset` API。
 
 ### 3.5 README 信息过时、缺少用法与所有权文档【已更新】
 - 位置：`README.md`
@@ -216,12 +216,12 @@ rdtsc 插桩分解（1000 张量，含插桩自身开销，看比例）：扫描
 ### 1. 测试命令与结果
 
 ```
-zig build test                    # 32 pass, 0 fail
-zig build -Denable_sort=false test # 32 pass, 0 fail
+zig build test                    # 34 pass, 0 fail (33 in root.zig + 1 in benchmark.zig)
+zig build -Denable_sort=false test # 34 pass, 0 fail
 zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 ```
 
-`src/root.zig` 测试数从初始 2 个增至 32 个，分批对应的提交与断言：
+`src/root.zig` 测试数从初始 2 个增至 33 个（另 `src/benchmark.zig` 1 个），分批对应的提交与断言：
 
 | 提交 | 新增测试 / 断言 |
 |---|---|
@@ -233,6 +233,8 @@ zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 | `71a0cec` (1.10) | `serialize empty tensor list`：空列表输出 16 字节（N=8 + `"{}"` + 6 空格）、deserialize 0 张量、`TensorNotFound`；修复前 Debug 构建直接 panic |
 | `bad17b9` (1.11) | `serialized files are readable by the official reader layout`：N%8==0、total==8+N+data、padding 全空格、按官方公式 `buf[8+N..]` 取数据；`header size is little-endian per spec` 更新为断言补齐后长度（57→64）；另有库外双向互操作脚本验证（见 1.11） |
 | `1e4849c` (3.1) | `computeStats reports min, median, avg and max`：验证 5 个乱序样本的 min/median/avg/max/samples；benchmark 改为 c_allocator + 释放计入计时 + doNotOptimizeAway + 中位数与样本数 |
+| `1e50f19` (3.2) | `serializeTensors accepts a const slice and TensorInfo exposes DataOffset`：直接传 `&tensors` 调用 `serialize_tensors`、`DataOffset` 类型断言 `start/end`、数据往返；README 示例编译运行通过 |
+| `1166803` (3.3) | 无新单测；`zig build test` / `-Denable_sort=false test` / `-Doptimize=ReleaseFast` / `-Doptimize=Debug` 全通过，Debug benchmark 可正常工作 |
 
 ### 2. 项目自带 10MB 基准（5×2MB F32，`ReleaseFast`，5 次 Run）
 
