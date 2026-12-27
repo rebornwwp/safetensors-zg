@@ -251,14 +251,16 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
     var counter: std.Io.Writer.Discarding = .init(&discard_buf);
     try writeHeader(&counter.writer, tensors.items, order);
     const json_len: usize = @intCast(counter.fullCount());
-    if (json_len > MAX_HEADER_SIZE) return Error.HeaderOverflow;
     const padded_len = (json_len + 7) & ~(@as(usize, 7)); // nearest multiple of 8
+    if (padded_len > MAX_HEADER_SIZE) return Error.HeaderOverflow;
 
     // Single output allocation: 8 (header size) + padded header + all tensor data.
     const out_buffer = try allocator.alignedAlloc(u8, .@"8", 8 + padded_len + total_data_len);
 
-    // The spec mandates a little-endian u64 header size, independent of host endianness.
-    std.mem.writePackedInt(u64, out_buffer[0..8], 0, json_len, .little);
+    // The spec mandates a little-endian u64 header size, independent of host
+    // endianness. Like the official serializer, N covers the space padding so
+    // readers find tensor data at exactly 8 + N.
+    std.mem.writePackedInt(u64, out_buffer[0..8], 0, padded_len, .little);
 
     // Pass 2: write header directly into the output buffer, then pad with spaces.
     var fw = std.Io.Writer.fixed(out_buffer[8 .. 8 + padded_len]);
@@ -1247,11 +1249,51 @@ test "header size is little-endian per spec" {
     const expected_header = "{\"value\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}";
     try testing.expectEqualSlices(u8, expected_header, bytes[8 .. 8 + expected_header.len]);
 
-    // The 8-byte size prefix must be the little-endian encoding of the JSON
-    // length, independent of host endianness (safetensors spec).
+    // The 8-byte size prefix must be the little-endian encoding of the padded
+    // header length (like the official serializer), independent of host
+    // endianness (safetensors spec).
+    const padded_len = (expected_header.len + 7) & ~(@as(usize, 7));
     var expected_prefix: [8]u8 = undefined;
-    std.mem.writeInt(u64, &expected_prefix, expected_header.len, .little);
+    std.mem.writeInt(u64, &expected_prefix, padded_len, .little);
     try testing.expectEqualSlices(u8, &expected_prefix, bytes[0..8]);
+}
+
+test "serialized files are readable by the official reader layout" {
+    const testing = std.testing;
+    // The official reader locates tensor data at exactly 8 + N (it does not
+    // re-pad N), so the written N must include the space padding. Pick a
+    // tensor whose JSON header length is not a multiple of 8 to catch the
+    // off-by-padding bug.
+    const shape = [_]usize{3};
+    const data align(8) = [_]u8{ 0xde, 0xad, 0xbe };
+    var backing = [_]Tensor{.{
+        .name = "value",
+        .dtype = .u8,
+        .shape = &shape,
+        .data = &data,
+    }};
+    const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
+    const bytes = try serializeTensors(tensors, testing.allocator);
+    defer testing.allocator.free(bytes);
+
+    const n = std.mem.readInt(u64, bytes[0..8], .little);
+    try testing.expect(n % 8 == 0);
+    try testing.expectEqual(bytes.len, 8 + n + data.len);
+
+    // Official-style access: header is bytes[8 .. 8+N], data is bytes[8+N ..].
+    const header = bytes[8 .. 8 + n];
+    try testing.expect(header[0] == '{');
+    // Trailing padding must be spaces only.
+    var json_end = header.len;
+    while (json_end > 0 and header[json_end - 1] == ' ') : (json_end -= 1) {}
+    try testing.expect(header[json_end - 1] == '}');
+    try testing.expectEqualSlices(u8, &data, bytes[8 + n ..]);
+
+    // And our own reader agrees.
+    var file = try SafeTensorsFile.deserialize(bytes, testing.allocator);
+    defer file.deinit();
+    const view = try file.get("value");
+    try testing.expectEqualSlices(u8, &data, view.data);
 }
 
 test "all dtypes roundtrip and string dispatch" {
