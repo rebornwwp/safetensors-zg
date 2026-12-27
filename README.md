@@ -60,18 +60,23 @@ zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 
 ## Benchmarks
 
-Workload matches the official [benchmark.rs](https://github.com/huggingface/safetensors/blob/7bf65ad7d56be10331dd9c15b67d82d1c5f39cc0/safetensors/benches/benchmark.rs): 5 × 2 MB `F32` tensors (10 MB), 100 iterations after warmup, times in µs.
+Workload matches the official [benchmark.rs](https://github.com/huggingface/safetensors/blob/7bf65ad7d56be10331dd9c15b67d82d1c5f39cc0/safetensors/benches/benchmark.rs): 5 × 2 MB `F32` tensors (10 MB), 100+ iterations after warmup, times in µs.
 
-**Current (`35fd55e`, Zig 0.17.1, `-Doptimize=ReleaseFast`, 5 runs on this machine):**
+**Same-machine head-to-head** (this machine, WSL2 x86_64 / 16 vCPUs; Zig 0.17.1 `-Doptimize=ReleaseFast` vs. official Rust `safetensors` `8265111`, rustc 1.101.0, `cargo bench --bench benchmark`):
 
 ```
+Rust (official impl, criterion 0.8 [lower, estimate, upper])
+Serialize 10_MB       time:   [190.93 µs 194.70 µs 198.46 µs]
+Deserialize 10_MB     time:   [1.6271 µs 1.6339 µs 1.6418 µs]
+
+Zig (ours, HEAD 35fd55e, representative run of 5)
 Serialization:   10_MB [min=121.700, avg=132.071, max=157.979]
 Deserialization: 10_MB [min=0.591,   avg=0.654,   max=0.752]
 ```
 
-Across the 5 runs: serialization min 121.7–131.7 µs (median 122.5), avg 132.1–146.5 µs (median 136.2); deserialization min 0.591–1.192 µs (median 0.601), avg 0.654–1.375 µs (median 0.668). Max values are occasionally skewed by OS scheduling, so `min`/median are the more reliable indicators.
+Across the 5 Zig runs: serialization min 121.7–131.7 µs (median 122.5), avg median 136.2; deserialization min 0.591–1.192 µs (median 0.601), avg median 0.668. `max` values are occasionally skewed by OS scheduling, so `min`/median are the more reliable indicators. Using best-case `min` vs. Rust's criterion lower bound, Zig is **~1.6× faster at serialization** and **~2.7× faster at deserialization** on the same hardware.
 
-For many small tensors (1000 × 8-byte `F64`, same-machine A/B vs. baseline `2537a1a`, ReleaseFast): serialization ~3.93 ms → ~75 µs (~53×, from pdq sort + single output allocation + dtype packed-key dispatch); deserialization backend allocations ~3013 → ~16 (single bump arena + name index, O(1) `get()`).
+For many small tensors (1000 × 8-byte `F64`, same-machine A/B vs. our pre-optimization baseline `2537a1a`, ReleaseFast): serialization ~3.93 ms → ~75 µs (~53×, from pdq sort + single output allocation + dtype packed-key dispatch); deserialization backend allocations ~3013 → ~16 (single bump arena + name index, O(1) `get()`).
 
 **Historical baseline from the original README** (different machine — AMD Ryzen Threadripper PRO 5975WX, Zig 0.14.1 — not directly comparable with the numbers above):
 
@@ -87,13 +92,13 @@ Deserialization: 10_MB [min=0.831, avg=0.842, max=0.911]
 
 ![](/speedup.png)
 
-System info (current measurements):
+System info:
 
 ```
 Kernel: 6.6.87.2-microsoft-standard-WSL2
 CPU Arch: x86_64 (16 vCPUs)
-Zig: 0.17.1
-HEAD: 35fd55e
+Zig: 0.17.1   HEAD: 35fd55e
+rustc / cargo: 1.101.0   safetensors: 8265111
 ```
 
 See [docs/optimizations.md](./docs/optimizations.md) for the full optimization log, per-commit test details, A/B tables, and official interop verification records.

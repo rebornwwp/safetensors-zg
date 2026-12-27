@@ -150,7 +150,7 @@
 
 ### 3.5 README 信息过时、缺少用法与所有权文档【已更新】
 - 位置：`README.md`
-- 已落地：Zig 版本改为 ≥0.17.0（实测 0.17.1）；补可直接编译运行的 serialize → deserialize → `get()` 快速上手示例；写明 `serializeTensors` 输出缓冲所有权、`Tensor.data` 8 字节对齐、`SafeTensorsFile` 借用调用方缓冲区且 `deinit` 不释放它、对齐按 dtype.size() 检查、`get()` O(1) 与 `TensorNotFound`、15 种 dtype 范围；基准替换为当前 HEAD `35fd55e` 的 5 次实测（序列化 min 121.7–131.7µs / 中位数 122.5，反序列化 min 0.591–1.192µs / 中位数 0.601），原 Rust 0.14.1 数据明确保留为不同机器的历史基线，并附 1000 小张量 A/B 与详细文档链接。
+- 已落地：Zig 版本改为 ≥0.17.0（实测 0.17.1）；补可直接编译运行的 serialize → deserialize → `get()` 快速上手示例；写明 `serializeTensors` 输出缓冲所有权、`Tensor.data` 8 字节对齐、`SafeTensorsFile` 借用调用方缓冲区且 `deinit` 不释放它、对齐按 dtype.size() 检查、`get()` O(1) 与 `TensorNotFound`、15 种 dtype 范围；基准替换为当前 HEAD `35fd55e` 的 5 次实测（序列化 min 121.7–131.7µs / 中位数 122.5，反序列化 min 0.591–1.192µs / 中位数 0.601）并与**本机** `cargo bench` 官方 Rust 结果（194.70µs / 1.6339µs，≈1.6× / ≈2.7×）同机对照，原 Rust/0.14.1 数据明确保留为不同机器的历史基线，并附 1000 小张量 A/B 与详细文档链接。
 
 ## 建议执行顺序
 
@@ -244,7 +244,17 @@ zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 | BumpArena `c51deb4` | 0.569–0.630 / 0.631–1.849（min 显著改善） | 同上 |
 | **HEAD（含索引）`0e462d4`** | **119.2–138.9 / 132.3–187.1** | **0.600–0.631 / 0.677–0.894** |
 
-`max` 列频繁出现 200µs–88ms 离群值（OS 调度），故以 `min` 为主要依据；`avg` 参考中位数。相对基线：序列化基本持平（min 119→120–139µs）；反序列化 0.550→0.600µs（约 +0.05µs，来自 1.8 数据段校验 + 1.9 重复名索引），仍比官方 Rust ~2.55µs 快 ~4x。
+`max` 列频繁出现 200µs–88ms 离群值（OS 调度），故以 `min` 为主要依据；`avg` 参考中位数。
+
+**同机官方 Rust 实测（2026-12-28，USTC 镜像装 rustc/cargo 1.101.0，官方仓库 `8265111`，`cargo bench --bench benchmark`）：**
+
+```
+Rust (criterion 0.8 [lower, estimate, upper])
+Serialize 10_MB     time:   [190.93 µs 194.70 µs 198.46 µs]
+Deserialize 10_MB   time:   [1.6271 µs 1.6339 µs 1.6418 µs]
+```
+
+同机对比（Zig min vs Rust criterion lower bound）：序列化 121.7µs vs 190.93µs ≈ **1.57×**；反序列化 0.591µs vs 1.6271µs ≈ **2.75×**。此前「~4x」是跨机估算（拿本库 0.60µs 比原 README 中 Threadripper 上的 2.55µs），实际同机约 2.7×；README 已统一替换为这组同机数据。
 
 ### 3. 同机 A/B（` /tmp/opencode/ab`，`ReleaseFast`，30 次取 min/avg）
 
