@@ -16,17 +16,15 @@ pub fn main() !void {
     // Prepare one f32 tensor (2x2). Tensor.data is []align(8) const u8.
     const raw align(8) = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
     const shape = [_]usize{ 2, 2 };
-    var tensors = std.ArrayList(stz.Tensor).empty;
-    defer tensors.deinit(allocator);
-    try tensors.append(allocator, .{
+    const tensors = [_]stz.Tensor{.{
         .name = "weights",
         .dtype = .f32,
         .shape = &shape,
         .data = std.mem.sliceAsBytes(&raw),
-    });
+    }};
 
     // Serialize: returns one 8-byte-aligned buffer owned by the caller.
-    const bytes = try stz.serializeTensors(tensors, allocator);
+    const bytes = try stz.serializeTensors(&tensors, allocator);
     defer allocator.free(bytes);
 
     // Deserialize: borrows `bytes` (zero-copy) and owns only the parsed metadata.
@@ -49,7 +47,7 @@ zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 
 ### Ownership and alignment
 
-- `serializeTensors(tensors, allocator)` returns a single `[]align(8) u8` allocation owned by the caller; free it with `allocator.free(bytes)` (using the same alignment type). The input `Tensor` storage is only read and copied, never freed.
+- `serializeTensors(tensors: []const Tensor, allocator)` returns a single `[]align(8) u8` allocation owned by the caller; free it with `allocator.free(bytes)` (using the same alignment type). The input `Tensor` slice (e.g. `&tensors`, `list.items`) is only read and copied, never freed.
 - `Tensor.data` is `[]align(8) const u8`; `shape` is borrowed by the `Tensor` during serialization only.
 - `SafeTensorsFile.deserialize(data, allocator)` is **zero-copy**: `file.raw_data` and every `TensorView.data` borrow the caller's `data` buffer, which must outlive the `SafeTensorsFile`. `file.deinit()` frees only the parsed metadata allocated from `allocator`, **not** `data`. The buffer itself need not be 8-byte aligned (each tensor's data address is checked against its `dtype.size()` on `get()`).
 - `get(name)` returns `Error.TensorNotFound` if no such tensor exists; duplicate tensor names are rejected at deserialize time. `__metadata__` (string-to-string map) is validated but not exposed as a tensor.

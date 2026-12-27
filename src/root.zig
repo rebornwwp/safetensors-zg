@@ -142,7 +142,7 @@ fn tensorInfoLess(_: void, a: TensorInfo, b: TensorInfo) bool {
     return a.data_offset.start < b.data_offset.start;
 }
 
-fn tensorIndexLess(items: []Tensor, a: usize, b: usize) bool {
+fn tensorIndexLess(items: []const Tensor, a: usize, b: usize) bool {
     return tensorLess(items[a], items[b]);
 }
 
@@ -204,11 +204,11 @@ fn writeHeader(writer: *std.Io.Writer, tensors: []const Tensor, order: ?[]const 
 /// The returned buffer is 8-byte aligned so all supported dtype alignments
 /// hold when it is passed to `SafeTensorsFile.deserialize`.
 /// NOTE: might make more sense to accept a writer here
-pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Allocator) ![]align(8) u8 {
+pub fn serializeTensors(tensors: []const Tensor, allocator: std.mem.Allocator) ![]align(8) u8 {
     // Validate inputs before writing anything: data length must match shape
     // and dtype, and the shape product must not overflow.
     var total_data_len: usize = 0;
-    for (tensors.items) |tensor| {
+    for (tensors) |tensor| {
         var n: usize = 1;
         for (tensor.shape) |d| {
             n = std.math.mul(usize, n, d) catch return Error.TensorShapeOverflow;
@@ -223,9 +223,9 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
     // files) and otherwise pdq-sort indices rather than copying Tensor structs;
     // small lists use a stack buffer so no extra allocation is needed.
     var already_sorted = true;
-    if (build_options.enable_sort and tensors.items.len > 1) {
-        for (tensors.items[1..], 0..) |t, i| {
-            if (tensorLess(t, tensors.items[i])) {
+    if (build_options.enable_sort and tensors.len > 1) {
+        for (tensors[1..], 0..) |t, i| {
+            if (tensorLess(t, tensors[i])) {
                 already_sorted = false;
                 break;
             }
@@ -234,22 +234,22 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
     var stack_order: [64]usize = undefined;
     var heap_order: ?[]usize = null;
     defer if (heap_order) |o| allocator.free(o);
-    const order: ?[]usize = if (build_options.enable_sort and !already_sorted and tensors.items.len > 1) blk: {
-        const indices = if (tensors.items.len <= stack_order.len)
-            stack_order[0..tensors.items.len]
+    const order: ?[]usize = if (build_options.enable_sort and !already_sorted and tensors.len > 1) blk: {
+        const indices = if (tensors.len <= stack_order.len)
+            stack_order[0..tensors.len]
         else blk2: {
-            heap_order = try allocator.alloc(usize, tensors.items.len);
+            heap_order = try allocator.alloc(usize, tensors.len);
             break :blk2 heap_order.?;
         };
         for (0..indices.len) |i| indices[i] = i;
-        std.sort.pdq(usize, indices, tensors.items, tensorIndexLess);
+        std.sort.pdq(usize, indices, tensors, tensorIndexLess);
         break :blk indices;
     } else null;
 
     // Pass 1: count JSON bytes with a stack-buffered discarding writer (no alloc).
     var discard_buf: [512]u8 = undefined;
     var counter: std.Io.Writer.Discarding = .init(&discard_buf);
-    try writeHeader(&counter.writer, tensors.items, order);
+    try writeHeader(&counter.writer, tensors, order);
     const json_len: usize = @intCast(counter.fullCount());
     const padded_len = (json_len + 7) & ~(@as(usize, 7)); // nearest multiple of 8
     if (padded_len > MAX_HEADER_SIZE) return Error.HeaderOverflow;
@@ -264,14 +264,14 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
 
     // Pass 2: write header directly into the output buffer, then pad with spaces.
     var fw = std.Io.Writer.fixed(out_buffer[8 .. 8 + padded_len]);
-    try writeHeader(&fw, tensors.items, order);
+    try writeHeader(&fw, tensors, order);
     std.debug.assert(fw.end == json_len);
     @memset(out_buffer[8 + json_len .. 8 + padded_len], ' ');
 
     // Append tensor data in the same order as the header.
     var current_offset: usize = 8 + padded_len;
-    for (0..tensors.items.len) |pos| {
-        const tensor = tensors.items[if (order) |o| o[pos] else pos];
+    for (0..tensors.len) |pos| {
+        const tensor = tensors[if (order) |o| o[pos] else pos];
         @memcpy(out_buffer[current_offset .. current_offset + tensor.data.len], tensor.data);
         current_offset += tensor.data.len;
     }
@@ -282,14 +282,17 @@ pub fn serializeTensors(tensors: std.ArrayList(Tensor), allocator: std.mem.Alloc
 /// For Zigrad's style convention
 pub const serialize_tensors = serializeTensors;
 
+/// Half-open byte range `[start, end)` relative to the beginning of the data section.
+pub const DataOffset = struct {
+    start: usize,
+    end: usize,
+};
+
 pub const TensorInfo = struct {
     name: []const u8,
     dtype: Dtype,
     shape: []const usize,
-    data_offset: struct {
-        start: usize,
-        end: usize,
-    },
+    data_offset: DataOffset,
 };
 
 /// View into a tensor (after loading)
@@ -1124,7 +1127,7 @@ test "serialize sorts large unordered tensor list" {
         };
     }
     const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
-    const bytes = try serializeTensors(tensors, a);
+    const bytes = try serializeTensors(tensors.items, a);
     defer a.free(bytes);
 
     var f = try SafeTensorsFile.deserialize(bytes, a);
@@ -1176,7 +1179,7 @@ test "serialize writes output in a single allocation" {
     const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
 
     var counter = CountingAllocator{ .child = a };
-    const bytes = try serializeTensors(tensors, counter.allocator());
+    const bytes = try serializeTensors(tensors.items, counter.allocator());
     defer a.free(bytes);
     try std.testing.expectEqual(@as(usize, 1), counter.count);
 
@@ -1206,7 +1209,7 @@ test "serialize one caller-owned tensor" {
     }};
     const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
 
-    const bytes = try serializeTensors(tensors, testing.allocator);
+    const bytes = try serializeTensors(tensors.items, testing.allocator);
     defer testing.allocator.free(bytes);
     var file = try SafeTensorsFile.deserialize(bytes, testing.allocator);
     defer file.deinit();
@@ -1218,7 +1221,7 @@ test "serialize empty tensor list" {
     const testing = std.testing;
     // Used to panic in the sortedness check (`items[1..]` on an empty slice).
     const empty = std.ArrayList(Tensor).empty;
-    const bytes = try serializeTensors(empty, testing.allocator);
+    const bytes = try serializeTensors(empty.items, testing.allocator);
     defer testing.allocator.free(bytes);
 
     // An empty file is just the size prefix and an empty JSON object header.
@@ -1243,7 +1246,7 @@ test "header size is little-endian per spec" {
     }};
     const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
 
-    const bytes = try serializeTensors(tensors, testing.allocator);
+    const bytes = try serializeTensors(tensors.items, testing.allocator);
     defer testing.allocator.free(bytes);
 
     const expected_header = "{\"value\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}";
@@ -1273,7 +1276,7 @@ test "serialized files are readable by the official reader layout" {
         .data = &data,
     }};
     const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
-    const bytes = try serializeTensors(tensors, testing.allocator);
+    const bytes = try serializeTensors(tensors.items, testing.allocator);
     defer testing.allocator.free(bytes);
 
     const n = std.mem.readInt(u64, bytes[0..8], .little);
@@ -1310,7 +1313,7 @@ test "all dtypes roundtrip and string dispatch" {
             .data = &data,
         }};
         const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
-        const bytes = try serializeTensors(tensors, testing.allocator);
+        const bytes = try serializeTensors(tensors.items, testing.allocator);
         defer testing.allocator.free(bytes);
         var file = try SafeTensorsFile.deserialize(bytes, testing.allocator);
         defer file.deinit();
@@ -1333,7 +1336,7 @@ test "roundtrip odd-length f32 tensors (spec alignment)" {
         .{ .name = "b", .dtype = .f32, .shape = &shape, .data = &d2 },
     };
     const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
-    const bytes = try serializeTensors(tensors, testing.allocator);
+    const bytes = try serializeTensors(tensors.items, testing.allocator);
     defer testing.allocator.free(bytes);
     var file = try SafeTensorsFile.deserialize(bytes, testing.allocator);
     defer file.deinit();
@@ -1450,7 +1453,7 @@ test "serialize validates data length against shape and dtype" {
         .data = data[0..3], // 3 bytes, but 2x2 f32 requires 16
     }};
     const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
-    try std.testing.expectError(Error.TensorInvalidInfo, serializeTensors(tensors, a));
+    try std.testing.expectError(Error.TensorInvalidInfo, serializeTensors(tensors.items, a));
 }
 
 test "serialize rejects shape product overflow" {
@@ -1464,7 +1467,7 @@ test "serialize rejects shape product overflow" {
         .data = &data,
     }};
     const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
-    try std.testing.expectError(Error.TensorShapeOverflow, serializeTensors(tensors, a));
+    try std.testing.expectError(Error.TensorShapeOverflow, serializeTensors(tensors.items, a));
 }
 
 test "tensor names with special characters roundtrip" {
@@ -1475,7 +1478,7 @@ test "tensor names with special characters roundtrip" {
         const data: [3]u8 align(8) = .{ 1, 2, 3 };
         var backing = [_]Tensor{.{ .name = name, .dtype = .u8, .shape = &shape, .data = &data }};
         const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
-        const bytes = try serializeTensors(tensors, a);
+        const bytes = try serializeTensors(tensors.items, a);
         defer a.free(bytes);
         var f = try SafeTensorsFile.deserialize(bytes, a);
         defer f.deinit();
@@ -1569,7 +1572,7 @@ test "serialize rejects empty tensor name" {
     const data: [3]u8 align(8) = .{ 1, 2, 3 };
     var backing = [_]Tensor{.{ .name = "", .dtype = .u8, .shape = &shape, .data = &data }};
     const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
-    try std.testing.expectError(Error.InvalidTensorName, serializeTensors(tensors, a));
+    try std.testing.expectError(Error.InvalidTensorName, serializeTensors(tensors.items, a));
 }
 
 test "deserialize" {
@@ -1692,7 +1695,7 @@ test "all supported dtypes roundtrip" {
         };
     }
     const list = std.ArrayList(Tensor).fromOwnedSlice(&backing);
-    const bytes = try serializeTensors(list, a);
+    const bytes = try serializeTensors(list.items, a);
     defer a.free(bytes);
     var f = try SafeTensorsFile.deserialize(bytes, a);
     defer f.deinit();
@@ -1703,4 +1706,23 @@ test "all supported dtypes roundtrip" {
         try std.testing.expectEqualSlices(u8, &data, v.data);
     }
     try std.testing.expectError(Error.TensorNotFound, f.get("nonexistent"));
+}
+
+test "serializeTensors accepts a const slice and TensorInfo exposes DataOffset" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{3};
+    const data: [3]u8 align(8) = .{ 10, 20, 30 };
+    const tensors = [_]Tensor{.{ .name = "x", .dtype = .u8, .shape = &shape, .data = &data }};
+
+    // A []const Tensor literal works directly; no ArrayList is required.
+    const bytes = try serialize_tensors(&tensors, a);
+    defer a.free(bytes);
+
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    const view = try f.get("x");
+    const off: DataOffset = view.info.data_offset;
+    try std.testing.expectEqual(@as(usize, 0), off.start);
+    try std.testing.expectEqual(@as(usize, 3), off.end);
+    try std.testing.expectEqualSlices(u8, &data, view.data);
 }

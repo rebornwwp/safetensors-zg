@@ -157,7 +157,7 @@ fn benchSerialize(io: std.Io, allocator: std.mem.Allocator) !BmResult {
 
     // Warmup (like criterion's 3 s warmup, kept short here).
     for (0..10) |_| {
-        const bytes = try stz.serializeTensors(built.list, allocator);
+        const bytes = try stz.serializeTensors(built.list.items, allocator);
         std.mem.doNotOptimizeAway(bytes.ptr);
         allocator.free(bytes);
     }
@@ -166,7 +166,7 @@ fn benchSerialize(io: std.Io, allocator: std.mem.Allocator) !BmResult {
     defer sampler.deinit();
     while (sampler.shouldContinue()) {
         const t0 = std.Io.Timestamp.now(io, .awake);
-        const bytes = try stz.serializeTensors(built.list, allocator);
+        const bytes = try stz.serializeTensors(built.list.items, allocator);
         std.mem.doNotOptimizeAway(bytes.ptr);
         allocator.free(bytes); // Drop of the returned Vec in criterion's b.iter
         try sampler.record(t0);
@@ -186,7 +186,7 @@ fn benchDeserialize(io: std.Io, allocator: std.mem.Allocator) !BmResult {
     defer built.list.deinit(allocator);
     std.debug.assert(built.total_mb == n_layers * 2);
 
-    const serialized = try stz.serialize_tensors(built.list, allocator);
+    const serialized = try stz.serialize_tensors(built.list.items, allocator);
     defer allocator.free(serialized);
 
     for (0..100) |_| {
