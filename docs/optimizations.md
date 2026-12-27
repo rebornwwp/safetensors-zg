@@ -5,7 +5,7 @@
 >
 > 性能基线（Zig 0.17.1，`-Doptimize=ReleaseFast`，10MB，修改前 `2537a1a` 同机 5 次中位数）：
 > 序列化 min ≈ 119.3 µs / avg ≈ 135.4 µs，反序列化 min ≈ 0.55 µs / avg ≈ 0.57 µs。
-> 当前 HEAD（`0e462d4`，含 bump arena + 名字索引）：序列化 min ≈ 122–139 µs / avg ≈ 138–150 µs，反序列化 min ≈ 0.600 µs / avg ≈ 0.68–0.81 µs。
+> 当前 HEAD（`35fd55e`，含 bump arena、名字索引与 N 含 padding 修复）：序列化 min ≈ 121.7–131.7 µs（中位数 122.5）/ avg ≈ 132–146 µs，反序列化 min ≈ 0.591–0.601 µs / avg ≈ 0.65–0.67 µs。
 > 完整 A/B 与逐项测试细节见文末「附：P1 与规范补齐的详细测试 / 基准记录」。
 
 ## 1. 正确性与规范兼容（P0）
@@ -148,17 +148,17 @@
 - 位置：`src/root.zig:675-736`（目前仅 2 个测试）
 - 建议补充：多张量 + `enable_sort` 排序、**奇数长度 f32 多张量 roundtrip（1.7 回归）**、`__metadata__` 与未知属性、全部 dtype、损坏 JSON / 非法 token（不 panic）、未对齐输入、`start > end`、转义张量名、固定 little-endian 头部字节、错误路径无泄漏（`std.testing.allocator` 可检测）。
 
-### 3.5 README 信息过时、缺少用法与所有权文档
-- 位置：`README.md:23`、`src/root.zig:244-256`
-- 问题：系统信息记录 Zig 0.14.1，而 `build.zig.zon` 已要求 `minimum_zig_version = "0.17.0"`；基准数字也是旧版本测得。README 只有基准没有用法示例；`SafeTensorsFile.raw_data` 借用调用方缓冲区、`deinit()` 不释放它这一所有权约定没有任何文档说明，容易误用。
-- 建议：更新 Zig 版本与基准结果（或注明历史基线）；补一个 serialize → deserialize → get 的快速上手示例；在 `SafeTensorsFile`/`deserialize` 的 doc comment 中写明缓冲区所有权与对齐要求。
+### 3.5 README 信息过时、缺少用法与所有权文档【已更新】
+- 位置：`README.md`
+- 已落地：Zig 版本改为 ≥0.17.0（实测 0.17.1）；补可直接编译运行的 serialize → deserialize → `get()` 快速上手示例；写明 `serializeTensors` 输出缓冲所有权、`Tensor.data` 8 字节对齐、`SafeTensorsFile` 借用调用方缓冲区且 `deinit` 不释放它、对齐按 dtype.size() 检查、`get()` O(1) 与 `TensorNotFound`、15 种 dtype 范围；基准替换为当前 HEAD `35fd55e` 的 5 次实测（序列化 min 121.7–131.7µs / 中位数 122.5，反序列化 min 0.591–1.192µs / 中位数 0.601），原 Rust 0.14.1 数据明确保留为不同机器的历史基线，并附 1000 小张量 A/B 与详细文档链接。
 
 ## 建议执行顺序
 
 1. ~~**P0 全部**~~ **已完成**：1.1 ~ 1.8 全部修复并带回归测试（提交 `1fed214`、`ec204da`、`1cefe68`、`7b4ac80`、`2899db6`、`22491ad`、`2f35e3d`、`7814a25`）。
 2. ~~**2.1 + 2.3**~~ **已完成**：`676c839`、`dc2045b`，基准已重测。
 3. ~~**2.2 + 2.3b + 2.4 + 1.9**~~ **已完成**：`785e78a`、`c51deb4`、`0e462d4`。
-4. ~~**1.10 + 1.11（新发现正确性 bug）**~~ **已完成**：`71a0cec`（空列表 panic）、`bad17b9`（N 含 padding，官方互操作）。剩余 P2（3.1 ~ 3.5）。
+4. ~~**1.10 + 1.11（新发现正确性 bug）**~~ **已完成**：`71a0cec`（空列表 panic）、`bad17b9`（N 含 padding，官方互操作）。
+5. ~~**3.5 README**~~ **已完成**：Zig 版本、用法示例、所有权约定、基准数据全部更新。剩余 P2（3.1 基准降噪、3.2 API 签名、3.3 build.zig）。
 
 ## 附：parse 路径性能剖析（实验，Zig 0.17.1 / ReleaseFast）
 
