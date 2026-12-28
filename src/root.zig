@@ -461,8 +461,10 @@ pub const SafeTensorsFile = struct {
         const tensors = try parseHeader(data[8..header_end], a);
 
         // Build the name index once; this also rejects duplicate tensor keys
-        // as required by the spec (official UniqueMap).
+        // as required by the spec (official UniqueMap). Reserve capacity up
+        // front so insertion never grows/rehashes the table mid-loop.
         var index = std.StringArrayHashMapUnmanaged(usize).empty;
+        try index.ensureTotalCapacity(a, tensors.len);
         for (tensors, 0..) |t, i| {
             const gop = try index.getOrPut(a, t.name);
             if (gop.found_existing) return Error.DuplicateTensorName;
@@ -1101,6 +1103,36 @@ test "large unordered header is sorted by offset" {
     defer a.free(name);
     const v = try f.get(name);
     try std.testing.expectEqual(@as(usize, 4), v.data.len);
+}
+
+test "name index resolves every tensor at large scale" {
+    const a = std.testing.allocator;
+    const n = 1000;
+    var json = std.ArrayList(u8).empty;
+    defer json.deinit(a);
+    try json.appendSlice(a, "{");
+    var entry_buf: [128]u8 = undefined;
+    for (0..n) |i| {
+        if (i != 0) try json.appendSlice(a, ",");
+        const entry = try std.fmt.bufPrint(&entry_buf, "\"t{d}\":{{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[{d},{d}]}}", .{ i, i, i + 1 });
+        try json.appendSlice(a, entry);
+    }
+    try json.appendSlice(a, "}");
+    const buf = try testBuffer(a, json.items, n);
+    defer a.free(buf);
+
+    var f = try SafeTensorsFile.deserialize(buf, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, n), f.tensors.len);
+    try std.testing.expectEqual(@as(usize, n), f.index.count());
+    // Every name must resolve through the index; guards the up-front capacity
+    // reservation against off-by-one / load-factor mistakes at scale.
+    var name_buf: [16]u8 = undefined;
+    for (0..n) |i| {
+        const name = try std.fmt.bufPrint(&name_buf, "t{d}", .{i});
+        const v = try f.get(name);
+        try std.testing.expectEqual(@as(usize, 1), v.data.len);
+    }
 }
 
 test "serialize sorts large unordered tensor list" {
