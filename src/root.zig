@@ -289,6 +289,9 @@ pub const DataOffset = struct {
 };
 
 pub const TensorInfo = struct {
+    /// Escape-free names borrow the input buffer; escaped names are decoded
+    /// into the arena. Callers cannot tell the two apart: treat every name as
+    /// borrowed — it is invalid once the input buffer is freed.
     name: []const u8,
     dtype: Dtype,
     shape: []const usize,
@@ -408,7 +411,8 @@ const BumpArena = struct {
 };
 
 /// SafeTensors container representing a loaded file.
-/// All parsed metadata (names, shapes, tensor list) is owned by `arena`;
+/// Shapes, the tensor list and the name index are owned by `arena`;
+/// escape-free tensor names borrow `raw_data` (escaped names are arena-owned).
 /// `raw_data` borrows the caller's buffer and is never freed by `deinit`.
 pub const SafeTensorsFile = struct {
     const Self = @This();
@@ -442,6 +446,8 @@ pub const SafeTensorsFile = struct {
     }
 
     /// Deserialize a SafeTensors file from a byte buffer.
+    /// Zero-copy: tensor data and escape-free names borrow `data`, which must
+    /// outlive the returned file (treat all names as borrowed, like the data).
     pub fn deserialize(data: []const u8, allocator: std.mem.Allocator) !Self {
         if (data.len < 8) return Error.BufferTooSmall;
         const header_size = std.mem.readPackedInt(u64, data[0..8], 0, .little);
@@ -513,7 +519,9 @@ fn parseJsonUint(s: []const u8) !usize {
     return std.fmt.parseInt(usize, s, 10);
 }
 
-/// Parses JSON header from a slice into tensor metadata
+/// Parses JSON header from a slice into tensor metadata.
+/// Returned `TensorInfo.name` may borrow `json` (escape-free names); `json`
+/// must outlive any use of the returned metadata.
 fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
     var tensors = std.ArrayList(TensorInfo).empty;
     var seen_metadata = false;
@@ -528,7 +536,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
         const token = try scanner.nextToken();
         if (token != .String) return Error.InvalidHeader;
-        const tensor_name = try unescapeDupe(allocator, scanner.tokenString());
+        const tensor_name = try unescapeOrBorrow(allocator, scanner.tokenString());
         try scanner.expectToken(.Colon);
 
         if (std.mem.eql(u8, tensor_name, "__metadata__")) {
@@ -680,7 +688,8 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
     return tensors.toOwnedSlice(allocator);
 }
 
-/// For Zigrad's style convention
+/// For Zigrad's style convention. Same contract as `parseHeader`: returned
+/// names may borrow `json`, which must outlive their use.
 pub const parse_header = parseHeader;
 
 /// Parse exactly 4 hex digits at `start` into a u16.
@@ -697,6 +706,14 @@ fn parseHex4(raw: []const u8, start: usize) !u16 {
         v = v * 16 + d;
     }
     return v;
+}
+
+/// Like `unescapeDupe`, but borrows `raw` directly when it contains no
+/// backslash (zero allocation). The returned slice may point into the
+/// caller's header buffer and is only valid while that buffer lives.
+fn unescapeOrBorrow(allocator: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, raw, '\\') == null) return raw;
+    return unescapeDupe(allocator, raw);
 }
 
 /// Duplicate a raw JSON string token, decoding escapes (\" \\ \/ \b \f \n \r \t
@@ -1598,6 +1615,29 @@ test "escaped tensor names are decoded on parse" {
         defer f.deinit();
         _ = try f.get(case.name);
     }
+}
+
+test "deserialize borrows escape-free names from the input buffer" {
+    const a = std.testing.allocator;
+    const header = "{\"weights\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]},\"a\\nb\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[3,5]}}";
+    const buf = try testBuffer(a, header, 5);
+    defer a.free(buf);
+
+    var f = try SafeTensorsFile.deserialize(buf, a);
+    defer f.deinit();
+
+    // 按 offset 排序后 weights 在前。无转义名必须指向输入 buffer 内部。
+    const plain = f.tensors[0].name;
+    try std.testing.expectEqualStrings("weights", plain);
+    const buf_start = @intFromPtr(buf.ptr);
+    const plain_addr = @intFromPtr(plain.ptr);
+    try std.testing.expect(plain_addr >= buf_start and plain_addr + plain.len <= buf_start + buf.len);
+
+    // 含转义名仍解码为 arena 持有的拷贝，指针在 buffer 之外。
+    const escaped = f.tensors[1].name;
+    try std.testing.expectEqualStrings("a\nb", escaped);
+    const esc_addr = @intFromPtr(escaped.ptr);
+    try std.testing.expect(esc_addr < buf_start or esc_addr >= buf_start + buf.len);
 }
 
 test "invalid escapes rejected" {
