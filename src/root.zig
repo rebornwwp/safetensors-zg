@@ -1626,14 +1626,16 @@ test "deserialize borrows escape-free names from the input buffer" {
     var f = try SafeTensorsFile.deserialize(buf, a);
     defer f.deinit();
 
-    // 按 offset 排序后 weights 在前。无转义名必须指向输入 buffer 内部。
+    // Sorted by offset, weights comes first. An escape-free name must point
+    // into the input buffer.
     const plain = f.tensors[0].name;
     try std.testing.expectEqualStrings("weights", plain);
     const buf_start = @intFromPtr(buf.ptr);
     const plain_addr = @intFromPtr(plain.ptr);
     try std.testing.expect(plain_addr >= buf_start and plain_addr + plain.len <= buf_start + buf.len);
 
-    // 含转义名仍解码为 arena 持有的拷贝，指针在 buffer 之外。
+    // Escaped names are still decoded into an arena-owned copy, so their
+    // pointer lies outside the input buffer.
     const escaped = f.tensors[1].name;
     try std.testing.expectEqualStrings("a\nb", escaped);
     const esc_addr = @intFromPtr(escaped.ptr);
