@@ -506,6 +506,13 @@ pub const SafeTensorsFile = struct {
     }
 };
 
+/// Parse a JSON unsigned integer. Rejects leading zeros ("01"), which are
+/// invalid JSON (serde_json rejects them); std.fmt.parseInt alone accepts them.
+fn parseJsonUint(s: []const u8) !usize {
+    if (s.len > 1 and s[0] == '0' and s[1] >= '0' and s[1] <= '9') return Error.InvalidHeader;
+    return std.fmt.parseInt(usize, s, 10);
+}
+
 /// Parses JSON header from a slice into tensor metadata
 fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
     var tensors = std.ArrayList(TensorInfo).empty;
@@ -546,6 +553,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
                 gop.value_ptr.* = {};
                 if (try scanner.peek() == .Comma) {
                     _ = try scanner.nextToken();
+                    if (try scanner.peek() == .ObjectEnd) return Error.InvalidMetadata; // trailing comma
                 } else if (try scanner.peek() == .ObjectEnd) {
                     _ = try scanner.nextToken();
                     break;
@@ -590,7 +598,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
                             if (dim_token != .Number) return Error.InvalidHeader;
 
                             // NOTE: while the parser supports scientific notation, this wont.
-                            try dimensions.append(allocator, try std.fmt.parseInt(usize, scanner.tokenString(), 10));
+                            try dimensions.append(allocator, try parseJsonUint(scanner.tokenString()));
 
                             if (try scanner.peek() == .ArrayEnd) {
                                 _ = try scanner.nextToken(); // consume ']'
@@ -609,14 +617,14 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
                     // Get start offset
                     const start_token = try scanner.nextToken();
                     if (start_token != .Number) return Error.InvalidHeader;
-                    start_offset = try std.fmt.parseInt(usize, scanner.tokenString(), 10);
+                    start_offset = try parseJsonUint(scanner.tokenString());
 
                     try scanner.expectToken(.Comma);
 
                     // Get end offset
                     const end_token = try scanner.nextToken();
                     if (end_token != .Number) return Error.InvalidHeader;
-                    end_offset = try std.fmt.parseInt(usize, scanner.tokenString(), 10);
+                    end_offset = try parseJsonUint(scanner.tokenString());
 
                     try scanner.expectToken(.ArrayEnd);
                 } else { // unknown prop: skip its value
@@ -626,6 +634,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
                 // valid to find either a comma or end of object, I think?
                 if (try scanner.peek() == .Comma) {
                     _ = try scanner.nextToken(); // consume ','
+                    if (try scanner.peek() == .ObjectEnd) return Error.InvalidHeader; // trailing comma
                 } else if (try scanner.peek() != .ObjectEnd) {
                     return Error.InvalidHeader;
                 }
@@ -652,6 +661,7 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
         if (try scanner.peek() == .Comma) {
             _ = try scanner.nextToken(); // consume ','
+            if (try scanner.peek() == .ObjectEnd) return Error.InvalidHeader; // trailing comma
         } else if (try scanner.peek() == .ObjectEnd) {
             _ = try scanner.nextToken(); // consume '}'
             break;
@@ -1458,6 +1468,44 @@ test "missing required tensor fields rejected" {
     const buf = try testBuffer(a, header, 8);
     defer a.free(buf);
     try std.testing.expectError(Error.InvalidHeader, SafeTensorsFile.deserialize(buf, a));
+}
+
+test "trailing commas are rejected as invalid JSON" {
+    const a = std.testing.allocator;
+    const Case = struct { header: []const u8, err: anyerror };
+    const cases = [_]Case{
+        // serde_json (the official reader) rejects trailing commas; so must we.
+        .{ .header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},}", .err = Error.InvalidHeader }, // outer object
+        .{ .header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],}}", .err = Error.InvalidHeader }, // tensor object
+        .{ .header = "{\"__metadata__\":{\"a\":\"b\",},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", .err = Error.InvalidMetadata }, // metadata object
+    };
+    for (cases) |case| {
+        const buf = try testBuffer(a, case.header, 1);
+        defer a.free(buf);
+        try std.testing.expectError(case.err, SafeTensorsFile.deserialize(buf, a));
+    }
+}
+
+test "leading zeros are rejected as invalid JSON" {
+    const a = std.testing.allocator;
+    const Case = struct { header: []const u8, err: anyerror };
+    const cases = [_]Case{
+        // JSON integers may not have leading zeros ("01"); serde_json rejects them.
+        .{ .header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[01],\"data_offsets\":[0,1]}}", .err = Error.InvalidHeader }, // shape dim
+        .{ .header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[00,1]}}", .err = Error.InvalidHeader }, // offset start
+        .{ .header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,01]}}", .err = Error.InvalidHeader }, // offset end
+    };
+    for (cases) |case| {
+        const buf = try testBuffer(a, case.header, 1);
+        defer a.free(buf);
+        try std.testing.expectError(case.err, SafeTensorsFile.deserialize(buf, a));
+    }
+    // A plain "0" is valid and must still be accepted (guard against over-rejection).
+    const ok = try testBuffer(a, "{\"w\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}}", 0);
+    defer a.free(ok);
+    var f = try SafeTensorsFile.deserialize(ok, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 0), (try f.get("w")).data.len);
 }
 
 test "error paths free already-parsed tensors (no leaks)" {
