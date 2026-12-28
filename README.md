@@ -60,19 +60,39 @@ zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 
 Workload matches the official [benchmark.rs](https://github.com/huggingface/safetensors/blob/7bf65ad7d56be10331dd9c15b67d82d1c5f39cc0/safetensors/benches/benchmark.rs): 5 × 2 MB `F32` tensors (10 MB), 100+ iterations after warmup, times in µs.
 
-**Same-machine head-to-head** (this machine, WSL2 x86_64 / 16 vCPUs; Zig 0.17.1 `-Doptimize=ReleaseFast` vs. official Rust `safetensors` `8265111`, rustc 1.101.0, `cargo bench --bench benchmark`). Both use the system allocator, include the produced buffer/metadata `free`/`Drop` inside the timed region, prevent dead-code elimination, and warm up before sampling:
+**Same-machine head-to-head** (this machine, AMD Ryzen 7 9700X / WSL2 x86_64 16 vCPUs; Zig 0.17.1 `-Doptimize=ReleaseFast` vs. official Rust `safetensors` `8265111`, rustc 1.101.0, `cargo bench --bench benchmark`). Both use the system allocator, include the produced buffer/metadata `free`/`Drop` inside the timed region, prevent dead-code elimination, and warm up before sampling. Latest run at `HEAD ea3bb8d`, 3 interleaved runs with both sides pinned to the same logical CPU (`taskset -c 12`):
 
 ```
-Rust (official impl, criterion 0.8 [lower, estimate, upper]; representative of 3 runs)
-Serialize 10_MB       time:   [185.83 µs 189.51 µs 193.29 µs]
-Deserialize 10_MB     time:   [1.6891 µs 1.7034 µs 1.7204 µs]
+Rust (official impl, criterion 0.8 [lower, estimate, upper]; median across 3 runs)
+Serialize 10_MB       time:   [187.72 µs 191.28 µs 194.99 µs]
+Deserialize 10_MB     time:   [1.7190 µs 1.7295 µs 1.7429 µs]
 
-Zig (ours, HEAD 1e4849c; median of 3 runs, ~12k / 50k samples each)
-Serialization:   10_MB [min=104.839, median=120.709, avg=126.931, max=1515.697] (n=11813)
-Deserialization: 10_MB [min=0.551,   median=0.641,   avg=0.660,   max=34.385]   (n=50000)
+Zig (ours, HEAD ea3bb8d; median across 3 runs, ~11k / 50k samples each)
+Serialization:   10_MB [min=120.639, median=126.387, avg=133.505, max=674.302] (n≈11.1k–11.3k)
+Deserialization: 10_MB [min=0.602,   median=0.685,   avg=0.706,   max=42.667]  (n=50000)
 ```
 
-Across 3 interleaved runs: Rust serialize estimate 189.5–195.0 µs, deserialize 1.686–1.703 µs; Zig serialize median 119.8–122.4 µs (min 102.4–106.2), deserialize median 0.641 µs (min 0.531–0.551). Using median vs. Rust's criterion estimate, Zig is **~1.6× faster at serialization** and **~2.6× faster at deserialization** on the same hardware (min vs. lower bound: ~1.8× / ~3.1×). `max` is occasionally skewed by OS scheduling, so `min`/median are the more reliable indicators.
+Across these 3 interleaved runs: Rust serialize estimate 184.4–192.2 µs, deserialize 1.727–1.742 µs; Zig serialize median 126.4–128.4 µs (min 120.2–120.9), deserialize median 0.677–0.685 µs (min 0.601–0.603). Using median vs. Rust's criterion estimate, Zig is **~1.5× faster at serialization** (per-run ratios 1.46–1.52×) and **~2.5× faster at deserialization** (per-run 2.52–2.57×) on the same hardware (min vs. lower bound: ~1.6× / ~2.9×). A background QEMU TCG VM was running on the host during this session; in an earlier quiet session (`HEAD 1e4849c`, before the latest pulled commits) both sides were faster in absolute terms (Rust ~189.5–195.0 / ~1.69–1.70 µs, Zig ~119.8–122.4 / ~0.641 µs) and the ratios were ~1.6× / ~2.6×. `max` is occasionally skewed by OS scheduling, so `min`/median are the more reliable indicators.
+
+### New-commit batch A/B (`b761683` → `ea3bb8d`, deserialize-focused)
+
+Benchmarked locally against the pre-pull baseline `b761683` for the pulled commits `65ec331` (name-index `ensureTotalCapacity`), `e372815` (iterative `skipValue` object skipping, DoS fix) and `ad5b569` (reject JSON trailing commas / leading zeros), and `a1114ad` (borrow escape-free tensor names). Method: `c_allocator`, `deserialize + deinit` inside timing, `doNotOptimizeAway`, µs–ms batches of all variants interleaved inside one process with rotating order (separate paired control on the unchanged `serializeTensors` gave 0.0% median difference, IQR ≈ ±0.7%), 3 independent runs × 5 rounds × 20 sub-rounds; numbers below are medians across runs of paired per-sub-round % saved (positive = faster).
+
+| Comparison (saved %, median-based) | 5 × 2 MB (`weight0..4`) | 1000 tensors (`weight{i}`) | 1000 tensors (`model.layers.{i}…` long names) | 10000 tensors (`weight{i}`) | 10000 tensors (`model.layers.{i}…` long names) |
+|---|---|---|---|---|---|
+| **Net: HEAD `ea3bb8d` vs `b761683`** | **0.00%** (all 3 runs 0.00%) | **+1.75%** (runs 1.44–5.24%) | **+0.95%** (runs 0.86–4.60%) | **+10.35%** (runs 10.19–13.25%) | **+9.50%** (runs 8.75–12.75%) |
+| `65ec331` index prealloc vs `b761683` | −1.62% (min-based 0.00%, noise) | +1.49% | +1.89% | +9.27% | +9.50% |
+| `ad5b569` strict JSON vs `65ec331` (negative = slower) | −0.18% (min-based −3.59%) | −1.39% | −2.41% | −1.81% | −1.87% |
+| `a1114ad` name borrow, isolated¹ | +1.86% | +1.52% | +3.06% | +1.89% | +3.08% |
+| Experimental parser loop cleanup `head_z` vs HEAD¹ | +8.20% | +7.48% | +8.96% | +7.43% | +8.24% |
+
+¹ Isolated/experimental probes only (not in `src/`): `strict_z`/`head_z` check separators only once per iteration (comma at loop bottom, no post-comma or loop-top `peek()`) and use an `inline parseJsonUint` without the redundant `s[1]` bounds check; `head_z` = HEAD + `strict_z` parser loop, so its diff against `strict_z` isolates `a1114ad` name borrowing. Long names are `model.layers.{i}.self_attn.q_proj.weight` (38–41 bytes). See [docs/optimizations.md](./docs/optimizations.md) for full data and reproduction details.
+
+Conclusions:
+- **Serialization is untouched** (control A/B ≈ 0.0%).
+- **Official 5-tensor 10 MB workload:** net deserialize time at HEAD is unchanged vs. `b761683` (0.0% paired difference in all 3 in-process A/B runs; cross-process `benchmark_stz` runs fluctuate between ~0.66 and ~0.70 µs under host noise, with pre-pull and HEAD overlapping). Gains from index preallocation and name borrowing on 5 short names are offset by the strict-JSON checks.
+- **Large headers benefit clearly:** HEAD is **~9.5–10.4% faster at 10,000 tensors** (driven mainly by `65ec331` index preallocation, ~9.3–9.5% here — slightly above the 6–8% measured on macOS — plus ~3% from name borrowing for long names), and **~1–2% (up to ~5%) faster at 1,000 tensors**.
+- **Strict-JSON trade-off worth follow-up:** `ad5b569` brings real spec parity with serde_json (verified against official Python 0.8.0), but its implementation peeks again right after every comma (`,` → `peek()` → loop-top `peek()`), costing ~1.4–2.4% on 1k–10k tensor headers (min-based −3.6% on the 5-tensor header) and eating part of `a1114ad`'s name-borrow win. In `/tmp` probes, restructuring `parseHeader` so separators are checked once per iteration (comma at loop bottom; the next iteration's `nextToken() != .String` check then rejects `,}` naturally, with no loop-top `peek()` at all) plus an `inline parseJsonUint` passes all 38 `root.zig` tests (`zig test`) **and** makes HEAD ~8% faster even on the 10 MB workload (~0.616 → ~0.566 µs in-process).
 
 For many small tensors (1000 × 8-byte `F64`, same-machine A/B vs. our pre-optimization baseline `2537a1a`, ReleaseFast): serialization ~3.93 ms → ~75 µs (~53×, from pdq sort + single output allocation + dtype packed-key dispatch); deserialization backend allocations ~3013 → ~16 (single bump arena + name index, O(1) `get()`).
 
@@ -94,8 +114,8 @@ System info:
 
 ```
 Kernel: 6.6.87.2-microsoft-standard-WSL2
-CPU Arch: x86_64 (16 vCPUs)
-Zig: 0.17.1   HEAD: 1e4849c
+CPU: AMD Ryzen 7 9700X, x86_64 (16 vCPUs)
+Zig: 0.17.1   HEAD: ea3bb8d
 rustc / cargo: 1.101.0   safetensors: 8265111
 ```
 

@@ -104,3 +104,12 @@ zig build-exe ab.zig    -O ReleaseFast -lc && ./ab      # 交错 A/B，cur vs �
 `bench.zig` 对每个变体跑 `deserialize + deinit`（c_allocator，预热 + 采样），输出 min/avg 及相对 `cur` 的节省百分比。`ab.zig` 每轮 cur/real 交替各测一次、取 min/中位数，抗漂移抗尖峰，是 §4.1 收益的依据。变体源码 `stz_{cur,borrow,noindex,novalid,floor,prealloc}.zig` 均由 `src/root.zig` 复制后做单点改动得到（`build_options` import 替换为本地 `struct { pub const enable_sort = true; }`）；其中 `stz_prealloc.zig` 现为**已落地改动后**的 `src/root.zig` 原样拷贝。
 
 > 环境注记：本机临时目录 `/private/var/folders/.../T/opencode` 下新构建的二进制会被 SIGKILL（疑似安全策略），故探针放在 `~/workspace/scratch-opt` 运行。
+
+## 6. x86_64（WSL2）交叉验证与解析循环补充发现（2026-12-28）
+
+> 在 AMD Ryzen 7 9700X / WSL2 x86_64 / Zig 0.17.1 ReleaseFast 上对 §4.1、§4.2 及 `ad5b569` 严格 JSON 做了单进程 6 变体轮转交错配对复测（消除独立进程 ±6% 频率漂移）。详细原始数据与口径见 [optimizations.md](./optimizations.md) 文末「附录：外部批次提交（`b761683..ea3bb8d`）本机基准与归因」。
+
+- **§4.1 预分配（`65ec331`）**：x86_64 上 10000 张量省 **~9.3–9.5%**（median-based，min-based ~9.0%），比 macOS 的 6–8% 更明显；1000 张量 **~1.5–1.9%**。方向与量级结论一致。
+- **§4.2 名字借用（`a1114ad`）**：隔离名字借用的单独贡献约 **+1.5%（短名）/ +3.1%（长名）**（median-based；min-based +2.5~3.8%），与 macOS 的 ~3.6–4.9% 方向一致、数值略低（本探针基线循环更精简，名字 dupe 占比略降）。
+- **§4.1/4.2 合入后的新回退抵消项 —— `ad5b569` 严格 JSON 的额外 `peek()`**：`ad5b569` 为拒尾逗号在循环底部消费 `,` 后多 `peek()` 一次，叠加原有的循环顶部 `peek()`，每个属性多出重复 `skipWhitespace()` 与 token 分支，使反序列化比预分配基线**慢 ~1.4–2.4%**（5 张量 min-based 慢 ~3.6%），吃掉了 5 张量小头部的全部净收益（HEAD 对 `b761683` 5 张量净变化 **0.0%**，10000 张量净收益被抵消约 1.8–2% 后仍有 **+9.5~10.4%**）。
+- **新的安全候选（已在 `/tmp` 探针验证，尚未落库）**：分隔符检查合并到每轮迭代末尾一次（循环前处理 `{}` 空对象，循环顶部不再 `peek()`；消费 `,` 后直接靠下一轮 `nextToken() != .String` 拒绝 `,}`）+ `inline parseJsonUint`，保持严格 JSON 语义不变、38/38 `root.zig` 测试全绿，实测比当前 HEAD 再快 **7.4–9.0%**（5 张量也省 **8.2%**）。这补充了 §1「只剩个位数 % 小收益」的判断：在「严格 JSON + 名字借用」的新代码形态下，**去掉重复 peek 的循环结构调整仍有接近两位数的稳定空间**。
