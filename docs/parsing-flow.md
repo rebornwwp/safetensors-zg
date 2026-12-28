@@ -9,6 +9,7 @@
 > - 重复张量名（含转义写法）在 deserialize 建名→下标索引时拒绝，`get()` 改为 O(1)（清单 1.9、2.4）。
 > - `__metadata__` 严格校验为 string→string 且键唯一（清单 1.9）。
 > - 元数据统一由单线程非原子 `BumpArena` 分配，序列化输出单次分配（清单 2.3b、2.1）；排序改用 pdq + O(n) 有序快检（清单 2.2）。
+> - 名字零拷贝借用已落地（`a1114ad`）：无转义名直接借用 header 切片，含转义名才解码分配；所有名字一律视为借用 buffer（见下文所有权约定）。
 
 ## 0. 文件格式
 
@@ -70,7 +71,7 @@ padded_header_size = (63 + 7) & ~7 = 64
    - `"data_offsets"` → 读 `[0,16]`，两个 `parseInt` 得 `start=0, end=16`；
    - 未知属性 → 打印调试信息后 `skipValue()` 跳过（调试输出属残留副作用，见优化清单 1.6）。
 5. 四个字段（dtype/shape/start/end）齐全且 `start <= end` → 构造 `TensorInfo`：
-   - `name`：`unescapeDupe` 复制并解码 JSON 转义（无反斜杠时走快速 dupe 路径）；
+   - `name`：`unescapeOrBorrow`——无转义直接借用 header 切片（零分配），有转义才走 `unescapeDupe` 解码分配；
    - `shape`：接管已分配的 `[2,2]`；
    - `data_offset = {start: 0, end: 16}`（相对数据段起点）。
 6. 遇 `,` 继续下一个张量，遇 `}` 结束外层循环；闭括号后若有尾部垃圾则报错。
@@ -84,7 +85,7 @@ padded_header_size = (63 + 7) & ~7 = 64
 | `skipWhitespace` | 跳过空格、`\t`、`\n`、`\r` |
 | `peek()` | 看下一个 token 类型但不前进（非法输入返回 `Error.InvalidHeader`） |
 | `nextToken()` | 前进并切出 token：单字符符号、字符串（扫到结束引号）、数字（`0-9 . e E + -`）、`true/false/null` |
-| `tokenString()` | 返回当前 token 的原始切片（字符串去掉两端引号），不分配；张量名随后由 `unescapeDupe` 解码转义 |
+| `tokenString()` | 返回当前 token 的原始切片（字符串去掉两端引号），不分配；张量名随后由 `unescapeOrBorrow` 处理（无转义直接借用，有转义才解码分配） |
 | `expectToken()` | `nextToken()` 后比对类型，不符返回 `Error.InvalidHeader` |
 | `skipValue()` | 按大括号/中括号深度递归跳过整个值，用于 `__metadata__` 和未知属性 |
 
@@ -103,7 +104,7 @@ SafeTensorsFile{
 
 所有权约定：
 
-- `tensors` 里的 `name`/`shape` 由 `SafeTensorsFile` 持有，`file.deinit()` 负责释放；
+- `tensors` 里的 `shape` 由 arena 持有，`file.deinit()` 负责释放；`name` 无转义时借用 buffer、有转义时 arena 持有——调用方无法区分，**一律视为借用**，buffer 释放后名字失效；
 - `raw_data` 是调用方传入的缓冲区，`deinit()` **不释放**它；buffer 释放后所有视图失效。
 
 ## 4. 按需取数据 —— `get("weights")`（`src/root.zig:259`）
@@ -136,7 +137,7 @@ const weights: []const f32 = @ptrCast(@alignCast(view.data));
 文件字节
   │ deserialize：长度/上限/对齐校验，读出头长度
   ▼
-JSON 头切片 ──parseHeader──▶ []TensorInfo（name dupe + shape 分配，数据不碰）
+JSON 头切片 ──parseHeader──▶ []TensorInfo（name 借用/解码 + shape 分配，数据不碰）
   │                              │ enable_sort 按 offset 排序
   ▼                              ▼
 SafeTensorsFile{ tensors, raw_data = 整个 buffer }

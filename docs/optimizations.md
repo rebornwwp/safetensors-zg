@@ -235,6 +235,7 @@ zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 | `1e4849c` (3.1) | `computeStats reports min, median, avg and max`：验证 5 个乱序样本的 min/median/avg/max/samples；benchmark 改为 c_allocator + 释放计入计时 + doNotOptimizeAway + 中位数与样本数 |
 | `1e50f19` (3.2) | `serializeTensors accepts a const slice and TensorInfo exposes DataOffset`：直接传 `&tensors` 调用 `serialize_tensors`、`DataOffset` 类型断言 `start/end`、数据往返；README 示例编译运行通过 |
 | `1166803` (3.3) | 无新单测；`zig build test` / `-Denable_sort=false test` / `-Doptimize=ReleaseFast` / `-Doptimize=Debug` 全通过，Debug benchmark 可正常工作 |
+| `a1114ad` (remaining-optimizations §4.2) | `deserialize borrows escape-free names from the input buffer`：双张量头部（无转义 `weights` + 转义 `a\nb`），断言无转义名指针落在输入 buffer 范围内、转义名解码为 `a\nb` 且指针在 buffer 外（arena 持有）；契约统一为「名字一律视为借用 buffer」，README / parsing-flow 同步 |
 
 ### 2. 项目自带 10MB 基准（5×2MB F32，`ReleaseFast`，5 次 Run）
 

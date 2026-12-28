@@ -49,7 +49,7 @@ zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 
 - `serializeTensors(tensors: []const Tensor, allocator)` returns a single `[]align(8) u8` allocation owned by the caller; free it with `allocator.free(bytes)` (using the same alignment type). The input `Tensor` slice (e.g. `&tensors`, `list.items`) is only read and copied, never freed.
 - `Tensor.data` is `[]align(8) const u8`; `shape` is borrowed by the `Tensor` during serialization only.
-- `SafeTensorsFile.deserialize(data, allocator)` is **zero-copy**: `file.raw_data` and every `TensorView.data` borrow the caller's `data` buffer, which must outlive the `SafeTensorsFile`. `file.deinit()` frees only the parsed metadata allocated from `allocator`, **not** `data`. The buffer itself need not be 8-byte aligned (each tensor's data address is checked against its `dtype.size()` on `get()`).
+- `SafeTensorsFile.deserialize(data, allocator)` is **zero-copy**: `file.raw_data` and every `TensorView.data` borrow the caller's `data` buffer, which must outlive the `SafeTensorsFile`. Escape-free tensor names also borrow `data` directly (escaped names are decoded into the arena); callers cannot tell the two apart, so treat **all** names as borrowed — like `TensorView.data`, they are invalid once `data` is freed. `file.deinit()` frees only the parsed metadata allocated from `allocator`, **not** `data`. The buffer itself need not be 8-byte aligned (each tensor's data address is checked against its `dtype.size()` on `get()`).
 - `get(name)` returns `Error.TensorNotFound` if no such tensor exists; duplicate tensor names are rejected at deserialize time. `__metadata__` (string-to-string map) is validated but not exposed as a tensor.
 
 ### Supported dtypes
