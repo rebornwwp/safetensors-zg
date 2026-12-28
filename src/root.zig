@@ -922,23 +922,16 @@ const JsonScanner = struct {
         const token = try self.nextToken();
         switch (token) {
             .ObjectBegin => {
-                // Skip object contents
+                // Skip object contents iteratively by counting brace tokens.
+                // nextToken emits whole strings, so braces inside string
+                // literals never affect depth. No recursion: a hostile header
+                // may nest arbitrarily deep without overflowing the stack.
                 var depth: usize = 1;
                 while (depth > 0 and self.pos < self.input.len) {
                     const next = try self.nextToken();
                     switch (next) {
                         .ObjectBegin => depth += 1,
                         .ObjectEnd => depth -= 1,
-                        .String => {
-                            if (depth == 1) {
-                                try self.expectToken(.Colon);
-                                try self.skipValue();
-
-                                if (try self.peek() == .Comma) {
-                                    _ = try self.nextToken();
-                                }
-                            }
-                        },
                         else => {},
                     }
                 }
@@ -1416,6 +1409,27 @@ test "unknown properties are skipped silently" {
     const a = std.testing.allocator;
     const header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3],\"extra\":{\"nested\":[1,2]},\"flag\":true,\"note\":\"text\"}}";
     const buf = try testBuffer(a, header, 3);
+    defer a.free(buf);
+    var f = try SafeTensorsFile.deserialize(buf, a);
+    defer f.deinit();
+    const v = try f.get("w");
+    try std.testing.expectEqual(@as(usize, 3), v.data.len);
+}
+
+test "deeply nested unknown property is skipped without stack overflow" {
+    const a = std.testing.allocator;
+    // A hostile header may nest an unknown property arbitrarily deep. Skipping
+    // it must not recurse once per level: unbounded recursion overflows the
+    // stack and crashes the process (a DoS on a few-MB file). Regression guard.
+    const levels: usize = 100_000;
+    var json = std.ArrayList(u8).empty;
+    defer json.deinit(a);
+    try json.appendSlice(a, "{\"w\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3],\"evil\":");
+    for (0..levels) |_| try json.appendSlice(a, "{\"a\":");
+    try json.appendSlice(a, "0");
+    for (0..levels) |_| try json.appendSlice(a, "}");
+    try json.appendSlice(a, "}}");
+    const buf = try testBuffer(a, json.items, 3);
     defer a.free(buf);
     var f = try SafeTensorsFile.deserialize(buf, a);
     defer f.deinit();
