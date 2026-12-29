@@ -618,6 +618,10 @@ const ParsedHeader = struct {
 /// Returned names and metadata keys/values may borrow `json` (escape-free
 /// strings); `json` must outlive any use of the returned data.
 fn parseHeaderWithMetadata(json: []const u8, allocator: std.mem.Allocator) !ParsedHeader {
+    // serde_json requires valid UTF-8 and forbids unescaped control characters
+    // (other than JSON whitespace \t, \n, \r) anywhere in the header. One
+    // linear pass covers both checks before tokenization.
+    if (!isValidHeaderText(json)) return Error.InvalidHeader;
     var tensors = std.ArrayList(TensorInfo).empty;
     var metadata = Metadata.empty;
     var seen_metadata = false;
@@ -781,6 +785,34 @@ fn parseHeaderWithMetadata(json: []const u8, allocator: std.mem.Allocator) !Pars
         .tensors = try tensors.toOwnedSlice(allocator),
         .metadata = metadata,
     };
+}
+
+/// Validates UTF-8 (std's SIMD ASCII fast path) and rejects JSON-illegal
+/// control characters (< 0x20 other than \t, \n, \r) with SIMD scanning.
+fn isValidHeaderText(s: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(s)) return false;
+    if (std.simd.suggestVectorLength(u8)) |chunk_len| {
+        const Chunk = @Vector(chunk_len, u8);
+        const limit: Chunk = @splat(0x20);
+        const tab: Chunk = @splat('\t');
+        const lf: Chunk = @splat('\n');
+        const cr: Chunk = @splat('\r');
+        var i: usize = 0;
+        while (i + chunk_len <= s.len) : (i += chunk_len) {
+            const chunk: Chunk = s[i..][0..chunk_len].*;
+            const bad = (chunk < limit) & (chunk != tab) & (chunk != lf) & (chunk != cr);
+            if (@reduce(.Or, bad)) return false;
+        }
+        while (i < s.len) : (i += 1) {
+            const c = s[i];
+            if (c < 0x20 and c != '\t' and c != '\n' and c != '\r') return false;
+        }
+    } else {
+        for (s) |c| {
+            if (c < 0x20 and c != '\t' and c != '\n' and c != '\r') return false;
+        }
+    }
+    return true;
 }
 
 /// Parses JSON header from a slice into tensor metadata, discarding
@@ -963,6 +995,10 @@ const JsonScanner = struct {
                     // Parse string; a quote closes the string only when preceded
                     // by an even number of backslashes (odd = escaped quote).
                     while (self.pos < self.input.len) {
+                        // Global header validation already rejected other control
+                        // chars; \t, \n, \r (<= '\r') are legal whitespace only
+                        // outside strings.
+                        if (self.input[self.pos] <= '\r') return Error.InvalidHeader;
                         if (self.input[self.pos] == '"') {
                             var bs: usize = 0;
                             var i = self.pos;
@@ -1725,6 +1761,36 @@ test "deeply nested unknown property is skipped without stack overflow" {
     defer f.deinit();
     const v = try f.get("w");
     try std.testing.expectEqual(@as(usize, 3), v.data.len);
+}
+
+test "header rejects raw control characters and invalid UTF-8" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "{\"a\tb\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", // raw tab in name (#09)
+        "{\"a\x00b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", // raw NUL (#10)
+        "{\"a\xffb\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", // invalid UTF-8 (#11)
+        "{\"__metadata__\":{\"k\":\"a\x01b\"},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", // control in metadata value
+        "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],\"extra\":\"a\tb\"}}", // tab in skipped string
+        "{\"w\":{\"dtype\":\"\xff\",\"shape\":[1],\"data_offsets\":[0,1]}}", // invalid UTF-8 in dtype
+        "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}\x1f", // trailing control char
+        "{\"a\xc0\xafb\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", // overlong encoding
+        "{\"a\xeda\x80b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", // UTF-16 surrogate
+        "{\"a\xf4\x90\x80\x80\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", // > U+10FFFF
+    };
+    for (cases) |header| {
+        const buf = try testBuffer(a, header, 1);
+        defer a.free(buf);
+        try std.testing.expectError(Error.InvalidHeader, SafeTensorsFile.deserialize(buf, a));
+    }
+
+    // Valid JSON whitespace and multibyte UTF-8 names/values are accepted.
+    const ok = "{\n\t\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\" : {\r\n\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\n\"__metadata__\":{\"emoji\":\"\xf0\x9f\x9a\x80\"}\n}";
+    const buf = try testBuffer(a, ok, 1);
+    defer a.free(buf);
+    var f = try SafeTensorsFile.deserialize(buf, a);
+    defer f.deinit();
+    try std.testing.expectEqualStrings("\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", f.tensors[0].name);
+    try std.testing.expectEqualStrings("\xf0\x9f\x9a\x80", f.getMetadata("emoji").?);
 }
 
 test "unknown property values must be valid JSON (iterative skipValue)" {
