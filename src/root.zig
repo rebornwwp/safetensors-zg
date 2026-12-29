@@ -514,8 +514,8 @@ pub const SafeTensorsFile = struct {
 
 /// Parse a JSON unsigned integer. Rejects leading zeros ("01"), which are
 /// invalid JSON (serde_json rejects them); std.fmt.parseInt alone accepts them.
-fn parseJsonUint(s: []const u8) !usize {
-    if (s.len > 1 and s[0] == '0' and s[1] >= '0' and s[1] <= '9') return Error.InvalidHeader;
+inline fn parseJsonUint(s: []const u8) !usize {
+    if (s.len > 1 and s[0] == '0') return Error.InvalidHeader;
     return std.fmt.parseInt(usize, s, 10);
 }
 
@@ -528,12 +528,11 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
     var scanner = JsonScanner.init(json);
     try scanner.expectToken(.ObjectBegin);
-    while (true) {
-        if (try scanner.peek() == .ObjectEnd) {
-            _ = try scanner.nextToken(); // consume '}'
-            break;
-        }
-
+    const outer_empty = (try scanner.peek() == .ObjectEnd);
+    if (outer_empty) {
+        _ = try scanner.nextToken(); // empty outer object '{}'
+    }
+    while (!outer_empty) {
         const token = try scanner.nextToken();
         if (token != .String) return Error.InvalidHeader;
         const tensor_name = try unescapeOrBorrow(allocator, scanner.tokenString());
@@ -546,11 +545,11 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
             seen_metadata = true;
             try scanner.expectToken(.ObjectBegin);
             var meta_keys = std.StringArrayHashMapUnmanaged(void).empty;
-            while (true) {
-                if (try scanner.peek() == .ObjectEnd) {
-                    _ = try scanner.nextToken(); // consume '}'
-                    break;
-                }
+            const meta_empty = (try scanner.peek() == .ObjectEnd);
+            if (meta_empty) {
+                _ = try scanner.nextToken(); // empty metadata '{}'
+            }
+            while (!meta_empty) {
                 const key_token = try scanner.nextToken();
                 if (key_token != .String) return Error.InvalidMetadata;
                 const key = try unescapeDupe(allocator, scanner.tokenString());
@@ -560,10 +559,9 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
                 if (gop.found_existing) return Error.InvalidMetadata;
                 gop.value_ptr.* = {};
                 if (try scanner.peek() == .Comma) {
-                    _ = try scanner.nextToken();
-                    if (try scanner.peek() == .ObjectEnd) return Error.InvalidMetadata; // trailing comma
+                    _ = try scanner.nextToken(); // consume ','
                 } else if (try scanner.peek() == .ObjectEnd) {
-                    _ = try scanner.nextToken();
+                    _ = try scanner.nextToken(); // consume '}'
                     break;
                 } else {
                     return Error.InvalidMetadata;
@@ -580,11 +578,6 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
             // Parse tensor properties
             while (true) {
-                if (try scanner.peek() == .ObjectEnd) {
-                    _ = try scanner.nextToken(); // consume '}'
-                    break;
-                }
-
                 const prop_token = try scanner.nextToken();
                 if (prop_token != .String) return Error.InvalidHeader;
 
@@ -639,12 +632,13 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
                     try scanner.skipValue();
                 }
 
-                // valid to find either a comma or end of object, I think?
                 if (try scanner.peek() == .Comma) {
                     _ = try scanner.nextToken(); // consume ','
-                    if (try scanner.peek() == .ObjectEnd) return Error.InvalidHeader; // trailing comma
                 } else if (try scanner.peek() != .ObjectEnd) {
                     return Error.InvalidHeader;
+                } else {
+                    _ = try scanner.nextToken(); // consume '}'
+                    break;
                 }
             }
 
@@ -669,7 +663,6 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
 
         if (try scanner.peek() == .Comma) {
             _ = try scanner.nextToken(); // consume ','
-            if (try scanner.peek() == .ObjectEnd) return Error.InvalidHeader; // trailing comma
         } else if (try scanner.peek() == .ObjectEnd) {
             _ = try scanner.nextToken(); // consume '}'
             break;
@@ -1495,6 +1488,22 @@ test "trailing commas are rejected as invalid JSON" {
         .{ .header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},}", .err = Error.InvalidHeader }, // outer object
         .{ .header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],}}", .err = Error.InvalidHeader }, // tensor object
         .{ .header = "{\"__metadata__\":{\"a\":\"b\",},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", .err = Error.InvalidMetadata }, // metadata object
+    };
+    for (cases) |case| {
+        const buf = try testBuffer(a, case.header, 1);
+        defer a.free(buf);
+        try std.testing.expectError(case.err, SafeTensorsFile.deserialize(buf, a));
+    }
+}
+
+test "trailing comma after a property is rejected without top-of-loop peek" {
+    const a = std.testing.allocator;
+    const Case = struct { header: []const u8, err: anyerror };
+    const cases = [_]Case{
+        // Multiple properties followed by ',}' in tensor object and outer object.
+        .{ .header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],},}", .err = Error.InvalidHeader },
+        .{ .header = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},}", .err = Error.InvalidHeader },
+        .{ .header = "{\"__metadata__\":{\"a\":\"1\",},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}", .err = Error.InvalidMetadata },
     };
     for (cases) |case| {
         const buf = try testBuffer(a, case.header, 1);
