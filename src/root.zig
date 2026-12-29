@@ -30,6 +30,10 @@ pub const Error = error{
 /// Maximum header size limit [ref](https://github.com/huggingface/safetensors/blob/7bf65ad7d56be10331dd9c15b67d82d1c5f39cc0/safetensors/src/tensor.rs#L8)
 pub const MAX_HEADER_SIZE = 100_000_000;
 
+/// `__metadata__` string-to-string map. Keys and values follow the same
+/// borrowing contract as `TensorInfo.name` when used in `SafeTensorsFile`.
+pub const Metadata = std.StringArrayHashMapUnmanaged([]const u8);
+
 /// Officially supported data types
 pub const Dtype = enum {
     bool,
@@ -133,6 +137,10 @@ pub const Tensor = struct {
     data: []align(8) const u8,
 };
 
+fn stringLess(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
 fn tensorLess(a: Tensor, b: Tensor) bool {
     if (a.dtype.size() != b.dtype.size()) return a.dtype.size() > b.dtype.size();
     return std.mem.lessThan(u8, a.name, b.name);
@@ -146,40 +154,64 @@ fn tensorIndexLess(items: []const Tensor, a: usize, b: usize) bool {
     return tensorLess(items[a], items[b]);
 }
 
+/// Writes `s` as a JSON-escaped quoted string.
+fn writeEscapedString(writer: *std.Io.Writer, s: []const u8) !void {
+    try writer.writeAll("\"");
+    for (s) |c| {
+        switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            0x08 => try writer.writeAll("\\b"),
+            0x0C => try writer.writeAll("\\f"),
+            else => {
+                if (c < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{c});
+                } else {
+                    try writer.writeByte(c);
+                }
+            },
+        }
+    }
+    try writer.writeAll("\"");
+}
+
 /// Writes the JSON header for `tensors` in `order` (or natural order if null).
+/// `meta_keys` are the sorted keys of `metadata` (empty when no metadata).
 /// Used twice: once with a discarding writer to compute the exact JSON length,
 /// then directly into the output buffer.
-fn writeHeader(writer: *std.Io.Writer, tensors: []const Tensor, order: ?[]const usize) !void {
+fn writeHeader(
+    writer: *std.Io.Writer,
+    tensors: []const Tensor,
+    order: ?[]const usize,
+    metadata: ?Metadata,
+    meta_keys: []const []const u8,
+) !void {
     try writer.writeAll("{");
+    const has_meta = meta_keys.len != 0;
+    if (has_meta) {
+        try writer.writeAll("\"__metadata__\":{");
+        for (meta_keys, 0..) |key, i| {
+            if (i != 0) try writer.writeAll(",");
+            try writeEscapedString(writer, key);
+            try writer.writeAll(":");
+            try writeEscapedString(writer, metadata.?.get(key).?);
+        }
+        try writer.writeAll("}");
+    }
     var offset: usize = 0;
     for (0..tensors.len) |pos| {
         const tensor = tensors[if (order) |o| o[pos] else pos];
-        if (pos != 0) try writer.writeAll(",");
+        if (pos != 0 or has_meta) try writer.writeAll(",");
 
         const end_offset = offset + tensor.data.len;
 
-        // tensor name (JSON-escaped)
-        try writer.writeAll("\"");
-        if (tensor.name.len == 0) return Error.InvalidTensorName;
-        for (tensor.name) |c| {
-            switch (c) {
-                '"' => try writer.writeAll("\\\""),
-                '\\' => try writer.writeAll("\\\\"),
-                '\n' => try writer.writeAll("\\n"),
-                '\r' => try writer.writeAll("\\r"),
-                '\t' => try writer.writeAll("\\t"),
-                0x08 => try writer.writeAll("\\b"),
-                0x0C => try writer.writeAll("\\f"),
-                else => {
-                    if (c < 0x20) {
-                        try writer.print("\\u{x:0>4}", .{c});
-                    } else {
-                        try writer.writeByte(c);
-                    }
-                },
-            }
-        }
-        try writer.writeAll("\":{");
+        // "__metadata__" is a reserved key in the format.
+        if (tensor.name.len == 0 or std.mem.eql(u8, tensor.name, "__metadata__")) return Error.InvalidTensorName;
+        try writeEscapedString(writer, tensor.name);
+        try writer.writeAll(":{");
 
         // dtype
         try writer.print("\"dtype\":\"{s}\",", .{tensor.dtype.toString()});
@@ -201,10 +233,54 @@ fn writeHeader(writer: *std.Io.Writer, tensors: []const Tensor, order: ?[]const 
 }
 
 /// Serialize a list of Tensors into a buffer formatted as safetensors.
+/// Equivalent to `serializeTensorsWithMetadata(tensors, null, allocator)`.
 /// The returned buffer is 8-byte aligned so all supported dtype alignments
 /// hold when it is passed to `SafeTensorsFile.deserialize`.
 /// NOTE: might make more sense to accept a writer here
 pub fn serializeTensors(tensors: []const Tensor, allocator: std.mem.Allocator) ![]align(8) u8 {
+    return serializeTensorsWithMetadata(tensors, null, allocator);
+}
+
+/// Serialize `tensors` together with an optional `__metadata__` map.
+/// Metadata keys are written in lexicographical order (matching the official
+/// `BTreeMap` ordering) and appear first in the header. Tensor names equal to
+/// the reserved `"__metadata__"` key are rejected with `InvalidTensorName`.
+pub fn serializeTensorsWithMetadata(
+    tensors: []const Tensor,
+    metadata: ?Metadata,
+    allocator: std.mem.Allocator,
+) ![]align(8) u8 {
+    // Sort metadata keys once (lexicographically); stack buffer avoids an
+    // allocation for the common small-metadata case.
+    var stack_keys: [64][]const u8 = undefined;
+    var heap_keys: ?[][]const u8 = null;
+    defer if (heap_keys) |k| allocator.free(k);
+    const meta_keys: []const []const u8 = blk: {
+        const count = if (metadata) |m| m.count() else 0;
+        if (count == 0) break :blk &.{};
+        const keys = if (count <= stack_keys.len)
+            stack_keys[0..count]
+        else blk2: {
+            heap_keys = try allocator.alloc([]const u8, count);
+            break :blk2 heap_keys.?;
+        };
+        var i: usize = 0;
+        var it = metadata.?.iterator();
+        while (it.next()) |entry| : (i += 1) keys[i] = entry.key_ptr.*;
+        if (count > 1) std.sort.pdq([]const u8, keys, {}, stringLess);
+        break :blk keys;
+    };
+    // Rust's HashMap<String, String> can only hold valid UTF-8; reject invalid
+    // metadata strings so we never emit a header the official reader rejects.
+    if (meta_keys.len != 0) {
+        for (meta_keys) |key| {
+            if (!std.unicode.utf8ValidateSlice(key)) return Error.InvalidMetadata;
+        }
+        var it = metadata.?.iterator();
+        while (it.next()) |entry| {
+            if (!std.unicode.utf8ValidateSlice(entry.value_ptr.*)) return Error.InvalidMetadata;
+        }
+    }
     // Validate inputs before writing anything: data length must match shape
     // and dtype, and the shape product must not overflow.
     var total_data_len: usize = 0;
@@ -249,7 +325,7 @@ pub fn serializeTensors(tensors: []const Tensor, allocator: std.mem.Allocator) !
     // Pass 1: count JSON bytes with a stack-buffered discarding writer (no alloc).
     var discard_buf: [512]u8 = undefined;
     var counter: std.Io.Writer.Discarding = .init(&discard_buf);
-    try writeHeader(&counter.writer, tensors, order);
+    try writeHeader(&counter.writer, tensors, order, metadata, meta_keys);
     const json_len: usize = @intCast(counter.fullCount());
     const padded_len = (json_len + 7) & ~(@as(usize, 7)); // nearest multiple of 8
     if (padded_len > MAX_HEADER_SIZE) return Error.HeaderOverflow;
@@ -264,7 +340,7 @@ pub fn serializeTensors(tensors: []const Tensor, allocator: std.mem.Allocator) !
 
     // Pass 2: write header directly into the output buffer, then pad with spaces.
     var fw = std.Io.Writer.fixed(out_buffer[8 .. 8 + padded_len]);
-    try writeHeader(&fw, tensors, order);
+    try writeHeader(&fw, tensors, order, metadata, meta_keys);
     std.debug.assert(fw.end == json_len);
     @memset(out_buffer[8 + json_len .. 8 + padded_len], ' ');
 
@@ -281,6 +357,8 @@ pub fn serializeTensors(tensors: []const Tensor, allocator: std.mem.Allocator) !
 
 /// For Zigrad's style convention
 pub const serialize_tensors = serializeTensors;
+/// For Zigrad's style convention
+pub const serialize_tensors_with_metadata = serializeTensorsWithMetadata;
 
 /// Half-open byte range `[start, end)` relative to the beginning of the data section.
 pub const DataOffset = struct {
@@ -425,7 +503,7 @@ pub const SafeTensorsFile = struct {
     index: std.StringArrayHashMapUnmanaged(usize),
     /// `__metadata__` string-to-string map, owned by `arena`. Keys and values
     /// borrow `raw_data` when escape-free (as with tensor names).
-    metadata: std.StringArrayHashMapUnmanaged([]const u8),
+    metadata: Metadata,
     raw_data: []const u8,
 
     pub fn deinit(self: *Self) void {
@@ -533,7 +611,7 @@ inline fn parseJsonUint(s: []const u8) !usize {
 
 const ParsedHeader = struct {
     tensors: []TensorInfo,
-    metadata: std.StringArrayHashMapUnmanaged([]const u8),
+    metadata: Metadata,
 };
 
 /// Parses JSON header from a slice into tensors and `__metadata__`.
@@ -541,7 +619,7 @@ const ParsedHeader = struct {
 /// strings); `json` must outlive any use of the returned data.
 fn parseHeaderWithMetadata(json: []const u8, allocator: std.mem.Allocator) !ParsedHeader {
     var tensors = std.ArrayList(TensorInfo).empty;
-    var metadata = std.StringArrayHashMapUnmanaged([]const u8).empty;
+    var metadata = Metadata.empty;
     var seen_metadata = false;
 
     var scanner = JsonScanner.init(json);
@@ -1923,4 +2001,79 @@ test "serializeTensors accepts a const slice and TensorInfo exposes DataOffset" 
     try std.testing.expectEqual(@as(usize, 0), off.start);
     try std.testing.expectEqual(@as(usize, 3), off.end);
     try std.testing.expectEqualSlices(u8, &data, view.data);
+}
+
+test "serializeTensorsWithMetadata writes sorted __metadata__ and roundtrips" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{3};
+    const data: [3]u8 align(8) = .{ 10, 20, 30 };
+    const tensors = [_]Tensor{.{ .name = "w", .dtype = .u8, .shape = &shape, .data = &data }};
+
+    var meta = Metadata.empty;
+    try meta.put(a, "z", "1");
+    try meta.put(a, "format", "pt");
+    try meta.put(a, "a\"b", "c\nd");
+    defer meta.deinit(a);
+
+    const bytes = try serializeTensorsWithMetadata(&tensors, meta, a);
+    defer a.free(bytes);
+    const json_len = std.mem.readInt(u64, bytes[0..8], .little);
+    try std.testing.expect(std.mem.startsWith(u8, bytes[8 .. 8 + json_len],
+        "{\"__metadata__\":{\"a\\\"b\":\"c\\nd\",\"format\":\"pt\",\"z\":\"1\"},\"w\":"));
+
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 3), f.metadata.count());
+    try std.testing.expectEqualStrings("pt", f.getMetadata("format").?);
+    try std.testing.expectEqualStrings("c\nd", f.getMetadata("a\"b").?);
+    try std.testing.expectEqualStrings("1", f.getMetadata("z").?);
+    try std.testing.expectEqualSlices(u8, &data, (try f.get("w")).data);
+
+    // Re-serializing a parsed file's metadata must preserve it exactly.
+    const copy = try serializeTensorsWithMetadata(&tensors, f.metadata, a);
+    defer a.free(copy);
+    try std.testing.expectEqualSlices(u8, bytes, copy);
+}
+
+test "serializeTensorsWithMetadata with empty or null metadata matches serializeTensors" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{1};
+    const data: [1]u8 align(8) = .{7};
+    const tensors = [_]Tensor{.{ .name = "w", .dtype = .u8, .shape = &shape, .data = &data }};
+    const plain = try serializeTensors(&tensors, a);
+    defer a.free(plain);
+
+    const empty = Metadata.empty;
+    const with_empty = try serializeTensorsWithMetadata(&tensors, empty, a);
+    defer a.free(with_empty);
+    try std.testing.expectEqualSlices(u8, plain, with_empty);
+
+    const with_null = try serializeTensorsWithMetadata(&tensors, null, a);
+    defer a.free(with_null);
+    try std.testing.expectEqualSlices(u8, plain, with_null);
+}
+
+test "serializeTensors rejects reserved __metadata__ tensor name" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{1};
+    const data: [1]u8 align(8) = .{7};
+    const tensors = [_]Tensor{.{ .name = "__metadata__", .dtype = .u8, .shape = &shape, .data = &data }};
+    try std.testing.expectError(Error.InvalidTensorName, serializeTensors(&tensors, a));
+}
+
+test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{1};
+    const data: [1]u8 align(8) = .{7};
+    const tensors = [_]Tensor{.{ .name = "w", .dtype = .u8, .shape = &shape, .data = &data }};
+
+    var bad_key = Metadata.empty;
+    try bad_key.put(a, "\xff", "v");
+    defer bad_key.deinit(a);
+    try std.testing.expectError(Error.InvalidMetadata, serializeTensorsWithMetadata(&tensors, bad_key, a));
+
+    var bad_val = Metadata.empty;
+    try bad_val.put(a, "k", "\xff");
+    defer bad_val.deinit(a);
+    try std.testing.expectError(Error.InvalidMetadata, serializeTensorsWithMetadata(&tensors, bad_val, a));
 }
