@@ -154,6 +154,10 @@ fn tensorIndexLess(items: []const Tensor, a: usize, b: usize) bool {
     return tensorLess(items[a], items[b]);
 }
 
+fn tensorIndexNameLess(items: []const Tensor, a: usize, b: usize) bool {
+    return std.mem.lessThan(u8, items[a].name, items[b].name);
+}
+
 /// Writes `s` as a JSON-escaped quoted string.
 fn writeEscapedString(writer: *std.Io.Writer, s: []const u8) !void {
     try writer.writeAll("\"");
@@ -294,32 +298,57 @@ pub fn serializeTensorsWithMetadata(
         total_data_len += tensor.data.len;
     }
 
-    // Sort by dtype alignment (descending) and then by name as done in the
-    // official impl. Check sortedness in O(n) first (typical for already-built
-    // files) and otherwise pdq-sort indices rather than copying Tensor structs;
-    // small lists use a stack buffer so no extra allocation is needed.
-    var already_sorted = true;
-    if (build_options.enable_sort and tensors.len > 1) {
-        for (tensors[1..], 0..) |t, i| {
-            if (tensorLess(t, tensors[i])) {
-                already_sorted = false;
-                break;
-            }
-        }
-    }
-    var stack_order: [64]usize = undefined;
-    var heap_order: ?[]usize = null;
-    defer if (heap_order) |o| allocator.free(o);
-    const order: ?[]usize = if (build_options.enable_sort and !already_sorted and tensors.len > 1) blk: {
-        const indices = if (tensors.len <= stack_order.len)
-            stack_order[0..tensors.len]
+    // Reject duplicate input names (official UniqueMap semantics) and build the
+    // official output order (dtype size descending, then name ascending).
+    // Sorting indices by name makes duplicates adjacent regardless of dtype or
+    // input order; a stable O(n) counting partition of that name order by dtype
+    // size then yields the official order without a second comparison sort.
+    // Small lists use stack buffers so the output stays a single allocation.
+    var stack_name_order: [64]usize = undefined;
+    var stack_final_order: [64]usize = undefined;
+    var heap_name_order: ?[]usize = null;
+    var heap_final_order: ?[]usize = null;
+    defer if (heap_name_order) |o| allocator.free(o);
+    defer if (heap_final_order) |o| allocator.free(o);
+    const order: ?[]usize = if (tensors.len > 1) blk: {
+        const name_order = if (tensors.len <= stack_name_order.len)
+            stack_name_order[0..tensors.len]
         else blk2: {
-            heap_order = try allocator.alloc(usize, tensors.len);
-            break :blk2 heap_order.?;
+            heap_name_order = try allocator.alloc(usize, tensors.len);
+            break :blk2 heap_name_order.?;
         };
-        for (0..indices.len) |i| indices[i] = i;
-        std.sort.pdq(usize, indices, tensors, tensorIndexLess);
-        break :blk indices;
+        for (0..name_order.len) |i| name_order[i] = i;
+        std.sort.pdq(usize, name_order, tensors, tensorIndexNameLess);
+        for (name_order[1..], 0..) |idx, i| {
+            if (std.mem.eql(u8, tensors[idx].name, tensors[name_order[i]].name)) return Error.DuplicateTensorName;
+        }
+        if (!build_options.enable_sort) break :blk null;
+
+        // Stable counting partition by dtype size (descending). All supported
+        // byte sizes are powers of two in {1,2,4,8}, so bucket = @ctz(size).
+        // Iterating name_order keeps names ascending within each size group.
+        const final_order = if (tensors.len <= stack_final_order.len)
+            stack_final_order[0..tensors.len]
+        else blk2: {
+            heap_final_order = try allocator.alloc(usize, tensors.len);
+            break :blk2 heap_final_order.?;
+        };
+        var counts = [4]usize{ 0, 0, 0, 0 };
+        for (name_order) |idx| counts[@as(usize, @ctz(tensors[idx].dtype.size()))] += 1;
+        var offsets: [4]usize = undefined;
+        var acc: usize = 0;
+        var b: usize = 4;
+        while (b > 0) {
+            b -= 1;
+            offsets[b] = acc;
+            acc += counts[b];
+        }
+        for (name_order) |idx| {
+            const bucket = @as(usize, @ctz(tensors[idx].dtype.size()));
+            final_order[offsets[bucket]] = idx;
+            offsets[bucket] += 1;
+        }
+        break :blk final_order;
     } else null;
 
     // Pass 1: count JSON bytes with a stack-buffered discarding writer (no alloc).
@@ -2389,6 +2418,37 @@ test "zero-dimensional tensors still bound the non-zero dim product" {
     var f = try SafeTensorsFile.deserialize(ok, a);
     defer f.deinit();
     try std.testing.expectEqual(@as(usize, 0), (try f.get("w")).data.len);
+}
+
+test "serializeTensors rejects duplicate input tensor names" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{1};
+    const data: [1]u8 align(8) = .{7};
+    const data4: [4]u8 align(8) = .{ 1, 2, 3, 4 };
+    const tensors = [_]Tensor{
+        .{ .name = "w", .dtype = .u8, .shape = &shape, .data = &data },
+        .{ .name = "w", .dtype = .u8, .shape = &shape, .data = &data },
+    };
+    try std.testing.expectError(Error.DuplicateTensorName, serializeTensors(&tensors, a));
+    try std.testing.expectError(Error.DuplicateTensorName, serializeTensorsWithMetadata(&tensors, null, a));
+
+    // Non-adjacent duplicates (same dtype) must also be rejected, whether or
+    // not official sorting is enabled.
+    const non_adjacent = [_]Tensor{
+        .{ .name = "a", .dtype = .u8, .shape = &shape, .data = &data },
+        .{ .name = "b", .dtype = .u8, .shape = &shape, .data = &data },
+        .{ .name = "a", .dtype = .u8, .shape = &shape, .data = &data },
+    };
+    try std.testing.expectError(Error.DuplicateTensorName, serializeTensors(&non_adjacent, a));
+
+    // Cross-dtype duplicates: same name with different dtype sizes lands in
+    // different size groups, so an adjacency-only check would miss them.
+    const cross_dtype = [_]Tensor{
+        .{ .name = "w", .dtype = .f32, .shape = &shape, .data = &data4 },
+        .{ .name = "y", .dtype = .f32, .shape = &shape, .data = &data4 },
+        .{ .name = "w", .dtype = .u8, .shape = &shape, .data = &data },
+    };
+    try std.testing.expectError(Error.DuplicateTensorName, serializeTensors(&cross_dtype, a));
 }
 
 test "serializeTensors rejects reserved __metadata__ tensor name" {
