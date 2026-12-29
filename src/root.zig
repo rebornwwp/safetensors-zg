@@ -728,7 +728,7 @@ fn parseHeaderWithMetadata(json: []const u8, allocator: std.mem.Allocator) !Pars
 
                     try scanner.expectToken(.ArrayEnd);
                 } else { // unknown prop: skip its value
-                    try scanner.skipValue();
+                    try scanner.skipValue(allocator);
                 }
 
                 if (try scanner.peek() == .Comma) {
@@ -1047,44 +1047,205 @@ const JsonScanner = struct {
         if (token != expected) return Error.InvalidHeader;
     }
 
-    fn skipValue(self: *JsonScanner) !void {
-        const token = try self.nextToken();
-        switch (token) {
+    fn skipValue(self: *JsonScanner, allocator: std.mem.Allocator) !void {
+        // Strict iterative JSON value validation: no recursion, so a hostile
+        // header with arbitrarily deep nesting cannot overflow the stack.
+        var brackets = BracketStack.init(allocator);
+        const State = enum(u2) { expect_key, expect_value, expect_colon, after_value };
+        var state: State = .expect_key;
+        var allow_empty = false; // closing bracket permitted at current depth
+
+        const first = try self.nextToken();
+        switch (first) {
             .ObjectBegin => {
-                // Skip object contents iteratively by counting brace tokens.
-                // nextToken emits whole strings, so braces inside string
-                // literals never affect depth. No recursion: a hostile header
-                // may nest arbitrarily deep without overflowing the stack.
-                var depth: usize = 1;
-                while (depth > 0 and self.pos < self.input.len) {
-                    const next = try self.nextToken();
-                    switch (next) {
-                        .ObjectBegin => depth += 1,
-                        .ObjectEnd => depth -= 1,
-                        else => {},
-                    }
-                }
+                try brackets.push('}');
+                state = .expect_key;
+                allow_empty = true;
             },
             .ArrayBegin => {
-                // Skip array contents
-                var depth: usize = 1;
-                while (depth > 0 and self.pos < self.input.len) {
-                    const next = try self.nextToken();
-                    switch (next) {
-                        .ArrayBegin => depth += 1,
-                        .ArrayEnd => depth -= 1,
-                        else => {
-                            if (depth == 1 and try self.peek() == .Comma) {
-                                _ = try self.nextToken();
-                            }
-                        },
-                    }
-                }
+                try brackets.push(']');
+                state = .expect_value;
+                allow_empty = true;
             },
-            else => {}, // its a simple val and we already consumed it
+            .String => {
+                try validateSkippedString(self.tokenString());
+                return;
+            },
+            .Number => {
+                if (!isValidJsonNumber(self.tokenString())) return Error.InvalidHeader;
+                return;
+            },
+            .True, .False, .Null => return,
+            else => return Error.InvalidHeader,
+        }
+
+        while (brackets.depth > 0) {
+            const token = try self.nextToken();
+            const closer: u8 = if (token == .ObjectEnd) '}' else ']';
+            switch (state) {
+                .expect_key, .expect_value => switch (token) {
+                    .ObjectEnd, .ArrayEnd => {
+                        if (!allow_empty or closer != brackets.top()) return Error.InvalidHeader;
+                        brackets.pop();
+                        allow_empty = false;
+                        state = .after_value;
+                    },
+                    .ObjectBegin => {
+                        if (state == .expect_key) return Error.InvalidHeader;
+                        try brackets.push('}');
+                        state = .expect_key;
+                        allow_empty = true;
+                    },
+                    .ArrayBegin => {
+                        if (state == .expect_key) return Error.InvalidHeader;
+                        try brackets.push(']');
+                        state = .expect_value;
+                        allow_empty = true;
+                    },
+                    .String => {
+                        try validateSkippedString(self.tokenString());
+                        state = if (state == .expect_key) .expect_colon else .after_value;
+                        allow_empty = false;
+                    },
+                    .Number => {
+                        if (state == .expect_key) return Error.InvalidHeader;
+                        if (!isValidJsonNumber(self.tokenString())) return Error.InvalidHeader;
+                        state = .after_value;
+                        allow_empty = false;
+                    },
+                    .True, .False, .Null => {
+                        if (state == .expect_key) return Error.InvalidHeader;
+                        state = .after_value;
+                        allow_empty = false;
+                    },
+                    else => return Error.InvalidHeader,
+                },
+                .expect_colon => {
+                    if (token != .Colon) return Error.InvalidHeader;
+                    state = .expect_value;
+                    allow_empty = false;
+                },
+                .after_value => switch (token) {
+                    .Comma => {
+                        state = if (brackets.top() == '}') .expect_key else .expect_value;
+                        allow_empty = false; // trailing comma forbidden
+                    },
+                    .ObjectEnd, .ArrayEnd => {
+                        if (closer != brackets.top()) return Error.InvalidHeader;
+                        brackets.pop();
+                        allow_empty = false;
+                    },
+                    else => return Error.InvalidHeader,
+                },
+            }
         }
     }
 };
+
+/// Bracket stack for `skipValue`: 64 levels fit in a single u64 bitmask with
+/// zero allocation; deeper nesting spills into the caller's arena.
+const BracketStack = struct {
+    bits: u64 = 0, // bit i = 1 for '}', 0 for ']'
+    depth: usize = 0,
+    heap: ?[]u8 = null,
+    allocator: std.mem.Allocator,
+
+    fn init(allocator: std.mem.Allocator) BracketStack {
+        return .{ .allocator = allocator };
+    }
+
+    fn top(self: *const BracketStack) u8 {
+        std.debug.assert(self.depth > 0);
+        const idx = self.depth - 1;
+        if (idx < 64) {
+            return if ((self.bits >> @intCast(idx)) & 1 != 0) '}' else ']';
+        }
+        return self.heap.?[idx - 64];
+    }
+
+    fn push(self: *BracketStack, closer: u8) !void {
+        const idx = self.depth;
+        if (idx < 64) {
+            if (closer == '}') self.bits |= @as(u64, 1) << @intCast(idx);
+        } else {
+            const hidx = idx - 64;
+            if (self.heap == null) {
+                self.heap = try self.allocator.alloc(u8, 64);
+            } else if (hidx >= self.heap.?.len) {
+                self.heap = try self.allocator.realloc(self.heap.?, self.heap.?.len * 2);
+            }
+            self.heap.?[hidx] = closer;
+        }
+        self.depth += 1;
+    }
+
+    fn pop(self: *BracketStack) void {
+        self.depth -= 1;
+        const idx = self.depth;
+        if (idx < 64) self.bits &= ~(@as(u64, 1) << @intCast(idx));
+    }
+};
+
+/// RFC 8259 JSON number: `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
+fn isValidJsonNumber(s: []const u8) bool {
+    var i: usize = 0;
+    if (i < s.len and s[i] == '-') i += 1;
+    if (i >= s.len) return false;
+    if (s[i] == '0') {
+        i += 1;
+    } else if (s[i] >= '1' and s[i] <= '9') {
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
+    } else {
+        return false;
+    }
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        const frac_start = i;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
+        if (i == frac_start) return false;
+    }
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        i += 1;
+        if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+        const exp_start = i;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
+        if (i == exp_start) return false;
+    }
+    return i == s.len;
+}
+
+/// Validate escape sequences and raw control characters in a JSON string
+/// token (the quotes are excluded). UTF-8 validity is checked once for the
+/// whole header in `deserialize`.
+fn validateSkippedString(raw: []const u8) !void {
+    var i: usize = 0;
+    while (i < raw.len) {
+        const c = raw[i];
+        if (c < 0x20) return Error.InvalidHeader;
+        if (c != '\\') {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (i >= raw.len) return Error.InvalidHeader;
+        switch (raw[i]) {
+            '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => i += 1,
+            'u' => {
+                const hi = try parseHex4(raw, i + 1);
+                i += 5;
+                if (hi >= 0xD800 and hi <= 0xDBFF) {
+                    if (i + 6 > raw.len or raw[i] != '\\' or raw[i + 1] != 'u') return Error.InvalidHeader;
+                    const lo = try parseHex4(raw, i + 2);
+                    if (lo < 0xDC00 or lo > 0xDFFF) return Error.InvalidHeader;
+                    i += 6;
+                } else if (hi >= 0xDC00 and hi <= 0xDFFF) {
+                    return Error.InvalidHeader;
+                }
+            },
+            else => return Error.InvalidHeader,
+        }
+    }
+}
 
 /// Test helper: build a spec-shaped file buffer (LE size prefix + padded JSON header + zeroed data).
 fn testBuffer(allocator: std.mem.Allocator, header: []const u8, data_len: usize) ![]align(8) u8 {
@@ -1564,6 +1725,50 @@ test "deeply nested unknown property is skipped without stack overflow" {
     defer f.deinit();
     const v = try f.get("w");
     try std.testing.expectEqual(@as(usize, 3), v.data.len);
+}
+
+test "unknown property values must be valid JSON (iterative skipValue)" {
+    const a = std.testing.allocator;
+    const prefix = "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4],\"extra\":";
+    const suffix = "}}";
+    const invalid = [_][]const u8{
+        "[1,]", // trailing comma in array (Appendix A #06)
+        "{\"a\" 1}", // missing colon in object (Appendix A #07)
+        "1.2.3", // invalid number (Appendix A #08)
+        "{\"a\":1,}", // trailing comma in object
+        "{\"a\":1 \"b\":2}", // missing comma
+        "[1 2]", // missing comma
+        "{\"a\":1]", // mismatched brackets
+        "[1}", // mismatched brackets
+        "01", // leading zero
+        "-", // sign without digits
+        "1e", // exponent without digits
+        "1e+", // exponent sign without digits
+        ".5", // missing leading integer
+        "\"\\q\"", // invalid escape
+        "\"a\tb\"", // raw tab inside string
+        "\"\\uD800\"", // lone high surrogate
+        "\"\\uDC00\"", // lone low surrogate
+        "{", // truncated object
+        "[", // truncated array
+    };
+    for (invalid) |val| {
+        const header = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ prefix, val, suffix });
+        defer a.free(header);
+        const buf = try testBuffer(a, header, 4);
+        defer a.free(buf);
+        try std.testing.expectError(Error.InvalidHeader, SafeTensorsFile.deserialize(buf, a));
+    }
+
+    // Valid values (including braces inside strings and mixed nesting) still pass.
+    const valid = "{\"a\":\"}{\",\"b\":[1,-2.5e+3,true,false,null,{\"c\":[]},{}],\"d\":{}}";
+    const header = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ prefix, valid, suffix });
+    defer a.free(header);
+    const buf = try testBuffer(a, header, 4);
+    defer a.free(buf);
+    var f = try SafeTensorsFile.deserialize(buf, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 4), (try f.get("w")).data.len);
 }
 
 test "malformed headers return errors instead of panicking" {
