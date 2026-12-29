@@ -411,9 +411,11 @@ const BumpArena = struct {
 };
 
 /// SafeTensors container representing a loaded file.
-/// Shapes, the tensor list and the name index are owned by `arena`;
-/// escape-free tensor names borrow `raw_data` (escaped names are arena-owned).
-/// `raw_data` borrows the caller's buffer and is never freed by `deinit`.
+/// Shapes, the tensor list, the name index and the metadata table are owned by
+/// `arena`; escape-free names and metadata keys/values borrow `raw_data`
+/// (escaped strings are arena-owned). Treat all of them as borrowed: they are
+/// invalid once the input buffer is freed. `raw_data` borrows the caller's
+/// buffer and is never freed by `deinit`.
 pub const SafeTensorsFile = struct {
     const Self = @This();
     arena: BumpArena,
@@ -421,10 +423,19 @@ pub const SafeTensorsFile = struct {
     tensors: []TensorInfo,
     /// name -> index into `tensors`, owned by `arena`; also enforces unique keys.
     index: std.StringArrayHashMapUnmanaged(usize),
+    /// `__metadata__` string-to-string map, owned by `arena`. Keys and values
+    /// borrow `raw_data` when escape-free (as with tensor names).
+    metadata: std.StringArrayHashMapUnmanaged([]const u8),
     raw_data: []const u8,
 
     pub fn deinit(self: *Self) void {
         self.arena.deinit();
+    }
+
+    /// Look up a `__metadata__` value by key, or null if absent. The returned
+    /// slice borrows `raw_data` (or `arena`), just like `TensorInfo.name`.
+    pub fn getMetadata(self: Self, key: []const u8) ?[]const u8 {
+        return self.metadata.get(key);
     }
 
     /// Get a tensor by name in O(1), errors if not found.
@@ -464,14 +475,14 @@ pub const SafeTensorsFile = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
 
-        const tensors = try parseHeader(data[8..header_end], a);
+        const parsed = try parseHeaderWithMetadata(data[8..header_end], a);
 
         // Build the name index once; this also rejects duplicate tensor keys
         // as required by the spec (official UniqueMap). Reserve capacity up
         // front so insertion never grows/rehashes the table mid-loop.
         var index = std.StringArrayHashMapUnmanaged(usize).empty;
-        try index.ensureTotalCapacity(a, tensors.len);
-        for (tensors, 0..) |t, i| {
+        try index.ensureTotalCapacity(a, parsed.tensors.len);
+        for (parsed.tensors, 0..) |t, i| {
             const gop = try index.getOrPut(a, t.name);
             if (gop.found_existing) return Error.DuplicateTensorName;
             gop.value_ptr.* = i;
@@ -483,7 +494,7 @@ pub const SafeTensorsFile = struct {
         // section exactly.
         const data_section_len = data.len -| (8 + padded_header_size);
         var expected_start: usize = 0;
-        for (tensors) |t| {
+        for (parsed.tensors) |t| {
             var n: usize = 1;
             var has_zero = false;
             for (t.shape) |d| {
@@ -505,8 +516,9 @@ pub const SafeTensorsFile = struct {
         return Self{
             .arena = arena,
             .header_size = padded_header_size,
-            .tensors = tensors,
+            .tensors = parsed.tensors,
             .index = index,
+            .metadata = parsed.metadata,
             .raw_data = data,
         };
     }
@@ -519,11 +531,17 @@ inline fn parseJsonUint(s: []const u8) !usize {
     return std.fmt.parseInt(usize, s, 10);
 }
 
-/// Parses JSON header from a slice into tensor metadata.
-/// Returned `TensorInfo.name` may borrow `json` (escape-free names); `json`
-/// must outlive any use of the returned metadata.
-fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
+const ParsedHeader = struct {
+    tensors: []TensorInfo,
+    metadata: std.StringArrayHashMapUnmanaged([]const u8),
+};
+
+/// Parses JSON header from a slice into tensors and `__metadata__`.
+/// Returned names and metadata keys/values may borrow `json` (escape-free
+/// strings); `json` must outlive any use of the returned data.
+fn parseHeaderWithMetadata(json: []const u8, allocator: std.mem.Allocator) !ParsedHeader {
     var tensors = std.ArrayList(TensorInfo).empty;
+    var metadata = std.StringArrayHashMapUnmanaged([]const u8).empty;
     var seen_metadata = false;
 
     var scanner = JsonScanner.init(json);
@@ -544,7 +562,6 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
             if (seen_metadata) return Error.InvalidMetadata;
             seen_metadata = true;
             try scanner.expectToken(.ObjectBegin);
-            var meta_keys = std.StringArrayHashMapUnmanaged(void).empty;
             const meta_empty = (try scanner.peek() == .ObjectEnd);
             if (meta_empty) {
                 _ = try scanner.nextToken(); // empty metadata '{}'
@@ -552,12 +569,13 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
             while (!meta_empty) {
                 const key_token = try scanner.nextToken();
                 if (key_token != .String) return Error.InvalidMetadata;
-                const key = try unescapeDupe(allocator, scanner.tokenString());
+                const key = try unescapeOrBorrow(allocator, scanner.tokenString());
                 try scanner.expectToken(.Colon);
                 if (try scanner.nextToken() != .String) return Error.InvalidMetadata;
-                const gop = try meta_keys.getOrPut(allocator, key);
+                const value = try unescapeOrBorrow(allocator, scanner.tokenString());
+                const gop = try metadata.getOrPut(allocator, key);
                 if (gop.found_existing) return Error.InvalidMetadata;
-                gop.value_ptr.* = {};
+                gop.value_ptr.* = value;
                 if (try scanner.peek() == .Comma) {
                     _ = try scanner.nextToken(); // consume ','
                 } else if (try scanner.peek() == .ObjectEnd) {
@@ -678,7 +696,17 @@ fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
     if (!std.sort.isSorted(TensorInfo, tensors.items, {}, tensorInfoLess)) {
         std.sort.pdq(TensorInfo, tensors.items, {}, tensorInfoLess);
     }
-    return tensors.toOwnedSlice(allocator);
+    return .{
+        .tensors = try tensors.toOwnedSlice(allocator),
+        .metadata = metadata,
+    };
+}
+
+/// Parses JSON header from a slice into tensor metadata, discarding
+/// `__metadata__`. Returned `TensorInfo.name` may borrow `json`; `json` must
+/// outlive any use of the returned metadata.
+fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
+    return (try parseHeaderWithMetadata(json, allocator)).tensors;
 }
 
 /// For Zigrad's style convention. Same contract as `parseHeader`: returned
@@ -1775,6 +1803,31 @@ test "__metadata__ accepts a string-to-string map" {
     const v = try f.get("w");
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, v.data);
     try std.testing.expectError(Error.TensorNotFound, f.get("__metadata__"));
+
+    try std.testing.expectEqual(@as(usize, 2), f.metadata.count());
+    try std.testing.expectEqualStrings("pt", f.getMetadata("format").?);
+    try std.testing.expectEqualStrings("c\nd", f.getMetadata("a\"b").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), f.getMetadata("missing"));
+    // Escape-free values borrow the input buffer directly (no arena copy).
+    const pt = f.getMetadata("format").?;
+    try std.testing.expect(@intFromPtr(pt.ptr) >= @intFromPtr(buf.ptr) and
+        @intFromPtr(pt.ptr) < @intFromPtr(buf.ptr) + buf.len);
+}
+
+test "empty __metadata__ map and no metadata section" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "{\"__metadata__\":{},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+        "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+    };
+    for (cases) |header| {
+        const buf = try testBuffer(a, header, 1);
+        defer a.free(buf);
+        var f = try SafeTensorsFile.deserialize(buf, a);
+        defer f.deinit();
+        try std.testing.expectEqual(@as(usize, 0), f.metadata.count());
+        try std.testing.expectEqual(@as(?[]const u8, null), f.getMetadata("format"));
+    }
 }
 
 test "__metadata__ rejects invalid values and duplicate keys" {
