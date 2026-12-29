@@ -573,7 +573,10 @@ pub const SafeTensorsFile = struct {
         const data_section_len = data.len -| (8 + padded_header_size);
         var expected_start: usize = 0;
         for (parsed.tensors) |t| {
-            var n: usize = 1;
+            // Start from dtype.size() and bound all non-zero dims even when a
+            // zero dim makes the tensor empty, matching Rust's
+            // bitsize().checked_mul fold (multiplication cannot be skipped).
+            var n: usize = t.dtype.size();
             var has_zero = false;
             for (t.shape) |d| {
                 if (d == 0) {
@@ -582,7 +585,7 @@ pub const SafeTensorsFile = struct {
                 }
                 n = std.math.mul(usize, n, d) catch return Error.TensorShapeOverflow;
             }
-            const expected = if (has_zero) 0 else std.math.mul(usize, n, t.dtype.size()) catch return Error.TensorShapeOverflow;
+            const expected = if (has_zero) 0 else n;
             const s = t.data_offset.start;
             const e = t.data_offset.end;
             if (e - s != expected) return Error.TensorInvalidInfo;
@@ -2370,6 +2373,22 @@ test "duplicate required tensor fields are rejected" {
     var f = try SafeTensorsFile.deserialize(ok, a);
     defer f.deinit();
     try std.testing.expectEqual(@as(usize, 1), (try f.get("w")).data.len);
+}
+
+test "zero-dimensional tensors still bound the non-zero dim product" {
+    const a = std.testing.allocator;
+    // Appendix A #14: 4 (F32 size) * 2^62 overflows usize even though shape[0] == 0.
+    const bad = try testBuffer(a,
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[0,4611686018427387904],\"data_offsets\":[0,0]}}", 0);
+    defer a.free(bad);
+    try std.testing.expectError(Error.TensorShapeOverflow, SafeTensorsFile.deserialize(bad, a));
+
+    const ok = try testBuffer(a,
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[0,100,100],\"data_offsets\":[0,0]}}", 0);
+    defer a.free(ok);
+    var f = try SafeTensorsFile.deserialize(ok, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 0), (try f.get("w")).data.len);
 }
 
 test "serializeTensors rejects reserved __metadata__ tensor name" {
