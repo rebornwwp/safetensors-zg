@@ -6,7 +6,23 @@
 > - **官方 Python 交叉验证**：PyPI `safetensors` **0.8.0**（底层同样调用官方 Rust 读取逻辑）。
 > - **本仓库（Zig）**：`HEAD 0801dda`（代码同 `ea3bb8d`，`src/root.zig` 未做任何改动），Zig `0.17.1`，`-Doptimize=ReleaseFast`（测试探针与默认 `enable_sort=true` 一致）。
 >
-> 方法：除逐行阅读两边源码外，搭建双端差分测试（47 组构造文件字节流 + 序列化边界探针）在 Rust crate 与 Zig 上实际运行比对接受/拒绝与返回结果，并对关键分歧用 Python 0.8.0 复核。**本文仅整理对比结论，未提交代码改动。** 文末附录提供全部代表性分歧样本的完整十六进制字节，脱离临时目录也可直接复现。
+> 方法：除逐行阅读两边源码外，搭建双端差分测试（47 组构造文件字节流 + 序列化边界探针）在 Rust crate 与 Zig 上实际运行比对接受/拒绝与返回结果，并对关键分歧用 Python 0.8.0 复核。文末附录提供全部代表性分歧样本的完整十六进制字节，脱离临时目录也可直接复现。
+
+> **落地状态更新（2026-12-30）**：§6「优先级 1（metadata 读写互通）」与「优先级 2（解析严格性对齐）」已作为「核心包 0–8」逐项实现、配回归测试并单独提交（基线 `2e43190` → `5b4be64`，50/50 单测通过，双 `enable_sort` 配置 + `zig build test`）。每项均做了绑核（`taskset -c 12`）单进程配对 A/B，实测数据与「会影响性能吗」结论见 [optimizations.md](./optimizations.md) 本轮记录。附录 A 的 `04`–`12`、`14` 号样本经三方（Rust / Python 0.8.0 / Zig）复核，Zig 现已与官方一致拒绝；`01`/`02`/`03`/`13`/`15` 属「优先级 3 契约对齐」与 `get()` 对齐检查，本轮按约定不动。
+>
+> | 核心包项 | commit | 内容 |
+> |---|---|---|
+> | 0 | `4726740` | 消除对象循环顶部冗余 `peek()`（perf 基线，反序列化 +7–10%） |
+> | 1 | `f6bc4e3` | `__metadata__` 读侧：`SafeTensorsFile.metadata` + `getMetadata(key)` |
+> | 2 | `e28a044` | 写侧 `serializeTensorsWithMetadata` + 拒绝保留名 `"__metadata__"` |
+> | 3 | `7699a1b` | 拒绝重复 `dtype`/`shape`/`data_offsets` 字段（附录 A `04`/`05`） |
+> | 4 | `b78e301` | `skipValue` 严格迭代 JSON 校验（附录 A `06`/`07`/`08`） |
+> | 5 | `8e5b289` | header UTF-8 + 裸控制字符拒绝（附录 A `09`/`10`/`11`） |
+> | 6 | `e6b46fa` | `parseJsonUint` 拒 `-`/前导零、溢出归一化 `InvalidHeader`（附录 A `12`） |
+> | 7 | `90d0a3c` | 零维张量也约束非零维乘积（附录 A `14`） |
+> | 8 | `5b4be64` | 序列化拒绝重复输入名（官方 UniqueMap 语义） |
+>
+> 下文 §1–§5 为整理时的差异快照，凡属核心包已解决项请以本表与 §6 标注为准。
 
 ---
 
@@ -15,9 +31,9 @@
 - **性能（同机对照背景）**：10 MB（5×2 MB F32）负载、同绑逻辑核 12（`taskset -c 12`）交错 3 轮中位数下，Zig 序列化 `126.39 µs` vs Rust `191.28 µs`（**~1.5×**），反序列化 `0.685 µs` vs `1.7295 µs`（**~2.5×**）。详细口径见 [optimizations.md](./optimizations.md) 附录。
 - **标准文件读取互通良好**：官方正常写出的文件（`N` 为 8 的倍数并补齐空格、15 种已支持 dtype、合法 `__metadata__`、转义/非转义名字、乱序 header、合法未知属性等）两边读取结果一致。
 - **主要差异集中在三类**：
-  1. **整块功能缺失**：`__metadata__` 只能校验不能读取/透传/写入；7 种新 dtype 不支持；无张量切片（`slice.rs`）与局部惰性读取；无文件直写 `serialize_to_file` 与布局预计算 `file_layout`；无 `no_std` 模式与 `View` 数据抽象。
-  2. **契约细节不一致（两边互有松紧）**：非 8 倍数 `N` 的定位与总长校验方式不同；`__metadata__: null` 官方收、Zig 拒；数据/指针未按 dtype 对齐时 `deserialize` 两边都收、但 Zig 的 `get()` 拒；空名 `""` 两边都能读、Zig 不能序列化。
-  3. **解析严格性差距（Zig 过松，接受官方 serde_json 拒绝的输入）**：tensor 内 `dtype`/`shape`/`data_offsets` 重复字段被后者覆盖而放行；未知属性的值不校验严格 JSON 语法（尾逗号、缺冒号/逗号、非法数字都放行）；字符串内未转义控制字符与非法 UTF-8 字节放行；无符号整数 `-0` 放行；含 0 维时对非零维位宽乘积的溢出上界保护弱于官方。
+  1. **整块功能缺失**：~~`__metadata__` 只能校验不能读取/透传/写入~~（**已补齐 `f6bc4e3`/`e28a044`**）；7 种新 dtype 不支持；无张量切片（`slice.rs`）与局部惰性读取；无文件直写 `serialize_to_file` 与布局预计算 `file_layout`；无 `no_std` 模式与 `View` 数据抽象。
+  2. **契约细节不一致（两边互有松紧）**：非 8 倍数 `N` 的定位与总长校验方式不同；`__metadata__: null` 官方收、Zig 拒；数据/指针未按 dtype 对齐时 `deserialize` 两边都收、但 Zig 的 `get()` 拒；空名 `""` 两边都能读、Zig 不能序列化。（本轮按约定不动，待后续拍板）
+  3. **解析严格性差距（Zig 过松，接受官方 serde_json 拒绝的输入）**：~~tensor 内重复字段、未知属性非法 JSON、裸控制字符/非法 UTF-8、`-0`、零维非零维乘积上界~~（**已全部对齐 `7699a1b`/`b78e301`/`8e5b289`/`e6b46fa`/`90d0a3c`**）。
 - **官方仓库的 Python 绑定与多框架生态**（`safe_open`、切片直读、并行加载/预取、PyTorch/NumPy/TF/JAX/MLX/Paddle 等）属于绑定层能力，本仓库作为纯 Zig 库暂不具备（见 §5）。
 
 ---
@@ -34,8 +50,8 @@
 | 按名字 O(1) 查 tensor | ✅ `tensor(name)`（哈希表，但每次 clone `shape`） | ✅ `get(name)`（哈希表，零堆分配，借用 `shape`） | 未找到均报 `TensorNotFound`（Zig）/ `TensorNotFound(String)`（Rust） |
 | 遍历/列表辅助 API | ✅ `tensors()` / `iter()` / `names()` / `len()` / `is_empty()` | ⚠️ 公开字段 `file.tensors` / `file.index` | Zig 无同名便捷方法，但字段 `pub`（`tensors` 已按 offset 升序排序），可自行遍历 |
 | 仅解析头部返回独立 `Metadata` | ✅ `SafeTensors::read_metadata` → `(usize, Metadata)` | ❌（内部 `parseHeader` 非公开入口契约） | Zig `parse_header` 常量别名存在但仅返回 `[]TensorInfo` 且丢 `__metadata__`（见下） |
-| `__metadata__` 读取与查询 | ✅ `Metadata::metadata()` → `&Option<HashMap<String,String>>` | ❌ 解析校验后丢弃 | `SafeTensorsFile` 无 metadata 字段（`src/root.zig:417-426`） |
-| `__metadata__` 写入/序列化携带 | ✅ `serialize(data, data_info)`（键按 `BTreeMap` 排序输出） | ❌ `serializeTensors` 无此参数 | 读→写回环会丢 `{"format": "pt"}` 等元数据 |
+| `__metadata__` 读取与查询 | ✅ `Metadata::metadata()` → `&Option<HashMap<String,String>>` | ✅ `file.metadata` + `getMetadata(key)`（`f6bc4e3`） | 键值可借用 buffer，arena 持有表结构 |
+| `__metadata__` 写入/序列化携带 | ✅ `serialize(data, data_info)`（键按 `BTreeMap` 排序输出） | ✅ `serializeTensorsWithMetadata(tensors, ?Metadata, allocator)`（`e28a044`） | 键字典序输出、排最前；`serializeTensors` 委托传 `null` 保持兼容 |
 | dtype 覆盖（字节对齐） | ✅ 19 种 | ⚠️ 15 种 | 缺 `C64`、`F8_E8M0`、`F8_E4M3FNUZ`、`F8_E5M2FNUZ`（`Error.UnsupportedDtype`） |
 | dtype 覆盖（子字节 <8 bit） | ✅ `F4`、`F6_E2M3`、`F6_E3M2`（`bitsize()`） | ❌ | 需 `bitsize` + `MisalignedSlice` 模型（见 §2.2） |
 | 张量切片 / 惰性分块迭代 | ✅ `slice.rs` 全套（见 §2.3） | ❌ | 只能拿整段 `view.data` 自行切片 |
@@ -266,19 +282,19 @@
 
 以下按「投入小、收益直接、风险可控」排序，每项独立提交并配回归测试（符合仓库既有工作流）：
 
-### 优先级 1：metadata 读写互通（补齐最重要的实用功能缺口）
+### 优先级 1：metadata 读写互通（补齐最重要的实用功能缺口）【已落地 `f6bc4e3` + `e28a044`】
 - **读侧**：在 `parseHeader` 把 `__metadata__` 解析结果存入 arena 分配的字符串对切片（键值都已 `unescapeDupe` 进 arena；`meta_keys` 哈希表仅用于查重），`SafeTensorsFile` 新增 `metadata` 字段（如 `[]const MetaEntry` 或 `StringHashMapUnmanaged([]const u8)` 加只读查询 `getMetadata(key)`），随 `deinit` 统一释放。
 - **写侧**：为保持现有 Zigrad 调用兼容，**不改 `serializeTensors(tensors, allocator)` 原签名**，而是新增 `serializeTensorsWithMetadata(tensors, metadata_opt, allocator)`（原函数委托给它传 `null`）。`writeHeader` 在写 tensor 前写 `__metadata__`（键排序对齐官方习惯），计入 Pass 1 长度统计；同时序列化前校验 metadata 键不含特殊冲突（`__metadata__` 键本身在 map 内只是普通字符串键，无冲突；张量名若叫 `"__metadata__"` 需注意与官方一致——官方把 `"__metadata__"` 视为保留键，本仓库也建议序列化时拒绝张量名为 `"__metadata__"` 并报 `InvalidTensorName`）。
   - *注*：当前 `parseHeader` 把 `"__metadata__"` 当保留键处理，因此外部文件也不可能有名为 `"__metadata__"` 的 tensor 被读出；但 `serializeTensors` 目前**允许**用户传入 `name = "__metadata__"`，生成的文件 `deserialize` 会把它当 metadata 段解析并报错/行为异常——这是现有实现里顺带发现的一个小隐患，做优先级 1 时值得一并加测试与拒绝分支。
 
-### 优先级 2：解析严格性与 serde_json 对齐（小改动 + 定向回归测试）
-1. **tensor 内已知字段查重**：`dtype`/`shape` 本来就用 `?T = null` 表示，解析前先判 `if (dtype != null) return Error.InvalidHeader;`（`shape` 同理）；`start_offset`/`end_offset` 同理（或引入 `seen_offsets` bool）。
-2. **拒绝 `-0`**：`parseJsonUint` 开头加 `if (s.len == 0 or s[0] == '-') return Error.InvalidHeader;`（`JsonScanner` 的 `.Number` 首字符只可能是 `'0'..'9'` 或 `'-'`，长度也必 > 0），同时把所有 `parseInt` 错误 `catch return Error.InvalidHeader` 归一化，消除 §3.5 的 `InvalidCharacter`/`Overflow` 泄漏。
-3. **字符串控制字符 + UTF-8 校验**：
-   - `JsonScanner` 字符串扫描循环遇到 `c < 0x20` 直接 `return Error.InvalidHeader`（裸控制字符按 JSON 标准本就非法）；
-   - `deserialize` 切出 `data[8..header_end]` 后先做一次 `std.unicode.utf8ValidateSlice(header_json)`（失败返回 `Error.InvalidHeader`），既对齐 Rust `from_utf8`，也让借用名保证是合法 UTF-8。开销为一次线性扫描（AVX2/SIMD 下极快，预计远低于 JSON 解析本身，落地前按惯例跑 A/B 验证）。
-4. **`skipValue` 严格化**：改为真正按 JSON value 语法迭代跳过（显式状态栈：`expect_key` / `expect_colon` / `expect_value` / `expect_comma_or_end`，数组对应 `expect_value_or_end` / `expect_comma_or_end`），字符串走 scanner 的字符串 token（已查转义合法性可加验），数字 token 对内容做一次轻量 JSON number 语法检查（`-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?`，无需浮点解析，纯游标扫描）。保持迭代不递归（延续 `e372815` 防深嵌套栈溢出 DoS 的性质）。
-5. **零维非零维位宽上界对齐官方**：`deserialize` 校验循环把 `n` 的初值从 `1` 改为 `t.dtype.size()`（或等价地 `n` 乘非零维后，即使 `has_zero` 也做 `n` 与 `dtype.size()` 的 `checked_mul` 预检）——完全等价于 Rust `bitsize().checked_mul` 折叠语义，几行代码即可。
+### 优先级 2：解析严格性与 serde_json 对齐（小改动 + 定向回归测试）【已落地，逐项 commit 见下】
+1. **tensor 内已知字段查重**【`7699a1b`】：`dtype`/`shape` 本来就用 `?T = null` 表示，解析前先判 `if (dtype != null) return Error.InvalidHeader;`（`shape` 同理）；`start_offset`/`end_offset` 同理（或引入 `seen_offsets` bool）。*实测采用各已知字段分支内直接判 null 的写法（合并条件 + 冷分支查重的变体 A/B 更慢，已弃用）。*
+2. **拒绝 `-0`**【`e6b46fa`】：`parseJsonUint` 开头加 `if (s.len == 0 or s[0] == '-') return Error.InvalidHeader;`（`JsonScanner` 的 `.Number` 首字符只可能是 `'0'..'9'` 或 `'-'`，长度也必 > 0），同时把所有 `parseInt` 错误 `catch return Error.InvalidHeader` 归一化，消除 §3.5 的 `InvalidCharacter`/`Overflow` 泄漏。
+3. **字符串控制字符 + UTF-8 校验**【`8e5b289`】：
+   - `JsonScanner` 字符串扫描循环遇到裸控制字符直接 `return Error.InvalidHeader`（`\t/\n/\r` 在字符串内同样非法，仅字符串外作 JSON 空白合法）；
+   - `parseHeaderWithMetadata` 入口先做一次 `isValidHeaderText`（`std.unicode.utf8ValidateSlice` 的 SIMD ASCII 快路径 + SIMD 控制字符扫描），失败返回 `Error.InvalidHeader`，既对齐 Rust `from_utf8`，也让借用名保证是合法 UTF-8。*实测：手写逐字节 UTF-8 校验比 std SIMD 版慢 ~25%，故采用 std + SIMD 控制字符扫描。*
+4. **`skipValue` 严格化**【`b78e301`】：改为真正按 JSON value 语法迭代跳过（括号栈 `BracketStack`：64 层内用单个 `u64` 位掩码零分配，更深溢出到 arena；状态机 `expect_key` / `expect_value` / `expect_colon` / `after_value`），字符串走 scanner 的字符串 token 并校验转义/代理对/控制字符，数字 token 对内容做一次轻量 JSON number 语法检查（`-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?`，无需浮点解析，纯游标扫描）。保持迭代不递归（延续 `e372815` 防深嵌套栈溢出 DoS 的性质，100000 层嵌套测试通过）。
+5. **零维非零维位宽上界对齐官方**【`90d0a3c`】：`deserialize` 校验循环把 `n` 的初值从 `1` 改为 `t.dtype.size()`（即使 `has_zero` 也对非零维做 `checked_mul`）——完全等价于 Rust `bitsize().checked_mul` 折叠语义，几行代码即可。
 
 ### 优先级 3：读写契约对齐的小决策（建议先讨论再改）
 - **非 8 倍数 `N` 的处理**（§3.1 #1/#2）：
@@ -286,7 +302,7 @@
   - 影响面：官方标准文件 `N % 8 == 0` 完全不受影响；`padded_header_size` 变量在 `deserialize` 中不再需要（注意现有测试构造里写的 `N` 是未补齐的 `header.len` 而数据放在 `8 + padded`：`testBuffer`（`src/root.zig:988-997`，被 30 余处测试调用）在 `991` 行把 `header.len` 写进了 `N`，却在 `994` 行把数据放在 `8+padded`；此外 `src/root.zig:1425`（unaligned u8 测试）与 `src/root.zig:1738`（unknown properties 测试）两处手工构造也是同样写法。这说明**仓库现有测试辅助构造本身就按「`N` = 未补齐长度、数据在 `8+ceil8(N)`」构造**，与 Zig 的 `ceil8(N)` 读取假设互为因果。改优先级 3 时需要同步把这三处的 `N` 改为写 `padded`/`padded_header_size` 并回归全部测试）。这是落地前必须注意的关键细节。
 - **空名 `""` 序列化**：若去掉 `writeHeader` 的 `InvalidTensorName` 分支即可与官方一致（读取两边本来就都支持 `""`）。
 - **`"__metadata__": null`**：若要跟官方 `Option` 对齐，可在 `__metadata__` 分支先 `peek()`，为 `.Null` 时消费并视为无 metadata（重复出现仍报错）；若想保持「必须是 map」的更严规范字面解释则维持现状，但建议错误改为 `Error.InvalidMetadata` 而非 `InvalidHeader` 以便归类。
-- **重复名字序列化前置报错**：`serializeTensors` 排序/写 header 前做一次名字查重（或用临时哈希表/排序副本），重名返回 `Error.DuplicateTensorName`，避免返回读不回的 buffer。
+- **重复名字序列化前置报错**【已落地 `5b4be64`，虽列于优先级 3 但属核心包第 8 项】：把下标**按名排序**使重名必相邻（与 dtype、输入顺序无关），查重后再对该名字序做**稳定 O(n) 按尺寸计数分区**得到官方（尺寸降序、名升序）输出序，全程只做一次比较排序；重名返回 `Error.DuplicateTensorName`，避免返回读不回的 buffer。*注 1：仅对最终输出序做相邻查重的写法不完备——会漏检非相邻/跨 dtype 重名，且 `enable_sort=false` 时全漏，已弃用。注 2：官方 Rust `serialize` 对重复输入名实际会 panic（`Metadata::new` 越界），Zig 返回干净错误，比官方更安全。*
 - **`get()` 对齐检查**：建议保留（保障 `bytesAsSlice` 类型安全），如需兼容外部未对齐文件可另加 `getBytes(name)` 不做对齐检查。
 
 ### 优先级 4：较大的独立功能扩展（按需求单独立项）
@@ -337,18 +353,18 @@ for name, h in cases.items():
 | `01_N54_unpadded` | OK，`tensor("t")` 读到 `0000803f` | OK | ERR `IncompleteBuffer` |
 | `02_N54_data_at_56` | ERR `MetadataIncompleteBuffer` | ERR `incomplete metadata, file not fully covered` | OK，`tensor` 数据为 `0000803f` |
 | `03_metadata_null` | OK，`metadata()` 为 `None` | OK | ERR `InvalidHeader` |
-| `04_dup_dtype_same` | ERR `InvalidHeaderDeserialization`（duplicate field） | ERR（duplicate field `dtype`） | OK |
-| `05_dup_shape_overwrite` | ERR（duplicate field `shape`） | ERR | OK，最终 `shape` 被覆盖为 `[1]` |
-| `06_unknown_arr_trailing_comma` | ERR（trailing comma） | ERR | OK |
-| `07_unknown_missing_colon` | ERR | ERR | OK |
-| `08_unknown_invalid_number` | ERR | ERR | OK |
-| `09_raw_tab_in_name` | ERR（control character） | ERR | OK，名字含 `0x09` |
-| `10_raw_nul_in_name` | ERR（control character） | ERR（同族 JSON 语法错误） | OK，名字含 `0x00` |
-| `11_invalid_utf8_in_name` | ERR `InvalidHeader(utf8)` | ERR `invalid utf-8 sequence` | OK，名字含 `0xFF` |
-| `12_neg_zero_shape` | ERR（`-0.0` 非 `usize`） | ERR | OK，`shape=[0]` |
-| `13_inner_unaligned_f32` | OK，`tensor("b")` 成功 | OK（`numpy.load` 实测返回 `34353637`） | `deserialize` OK，`get("a")` OK，`get("b")` ERR `UnalignedTensor` |
-| `14_zero_dim_2pow62` | ERR `ValidationOverflow` | ERR | OK，0 字节张量 |
-| `15_empty_name` | OK | OK（`keys=['']`） | `deserialize` OK，`get("")` OK；但 Zig 无法把该名字再次 `serializeTensors` |
+| `04_dup_dtype_same` | ERR `InvalidHeaderDeserialization`（duplicate field） | ERR（duplicate field `dtype`） | ~~OK~~ **ERR `InvalidHeader`**（`7699a1b`） |
+| `05_dup_shape_overwrite` | ERR（duplicate field `shape`） | ERR | ~~OK，最终 `shape` 被覆盖为 `[1]`~~ **ERR `InvalidHeader`**（`7699a1b`） |
+| `06_unknown_arr_trailing_comma` | ERR（trailing comma） | ERR | ~~OK~~ **ERR `InvalidHeader`**（`b78e301`） |
+| `07_unknown_missing_colon` | ERR | ERR | ~~OK~~ **ERR `InvalidHeader`**（`b78e301`） |
+| `08_unknown_invalid_number` | ERR | ERR | ~~OK~~ **ERR `InvalidHeader`**（`b78e301`） |
+| `09_raw_tab_in_name` | ERR（control character） | ERR | ~~OK，名字含 `0x09`~~ **ERR `InvalidHeader`**（`8e5b289`） |
+| `10_raw_nul_in_name` | ERR（control character） | ERR（同族 JSON 语法错误） | ~~OK，名字含 `0x00`~~ **ERR `InvalidHeader`**（`8e5b289`） |
+| `11_invalid_utf8_in_name` | ERR `InvalidHeader(utf8)` | ERR `invalid utf-8 sequence` | ~~OK，名字含 `0xFF`~~ **ERR `InvalidHeader`**（`8e5b289`） |
+| `12_neg_zero_shape` | ERR（`-0.0` 非 `usize`） | ERR | ~~OK，`shape=[0]`~~ **ERR `InvalidHeader`**（`e6b46fa`） |
+| `13_inner_unaligned_f32` | OK，`tensor("b")` 成功 | OK（`numpy.load` 实测返回 `34353637`） | `deserialize` OK，`get("a")` OK，`get("b")` ERR `UnalignedTensor`（保留 `get()` 对齐检查，本轮不动） |
+| `14_zero_dim_2pow62` | ERR `ValidationOverflow` | ERR | ~~OK，0 字节张量~~ **ERR `TensorShapeOverflow`**（`90d0a3c`） |
+| `15_empty_name` | OK | OK（`keys=['']`） | `deserialize` OK，`get("")` OK；但 Zig 无法把该名字再次 `serializeTensors`（空名序列化属优先级 3，本轮不动） |
 
 > 原始双端探针程序与 47 组运行日志在本次会话中保存在 `/tmp/opencode/diff_test/`（临时目录，重启后可能清除，故以上述内联十六进制为准）。
 

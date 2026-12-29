@@ -447,3 +447,100 @@ Deserialization: min 0.531–0.551 µs  median 0.641 µs        avg 0.660–0.67
 - 单测：`strict_z`（基于 `ad5b569`）`zig test` **37/37 通过**；`head_z`（基于 `ea3bb8d`）`zig test` **38/38 通过**（含既有的尾逗号、前导零、`__metadata__` 严格性、空 header `{}`、空 `__metadata__`、名字借用指针归属等全部回归测试）。若合入仓库，应额外补一条「`,}` 拒绝路径不依赖循环顶部 `peek` 但错误类型不变」的断言（现有测试已覆盖，补一条更明确的多属性尾随逗号用例亦可）。
 - 性能：该写法不仅抵消了 `ad5b569` 的全部回退，还因为**每个属性少一次循环顶部 `skipWhitespace()`/token 分支**，使得严格 JSON 版本（`strict_z`）反而比不做严格检查的 `65ec331` 还快 **6–8%**。
 - 建议（待用户决定，不擅自改源码）：将 §5.2 的循环结构与 `parseJsonUint` 调整作为独立性能提交落到 `src/root.zig`（保持 `e372815` 的迭代 `skipValue` 与 `a1114ad` 的名字借用不变），并同步在 `docs/optimizations.md` 勾选落地记录。
+
+---
+
+## 附录：核心包功能对齐（0–8）本轮实测（2026-12-30）
+
+> 落地 [rust-feature-parity.md](./rust-feature-parity.md) §6「优先级 1 + 优先级 2」共 9 项（编号 0–8），基线 `2e43190` → HEAD `5b4be64`，每项单独提交 + 回归测试，**50/50 单测通过**（`enable_sort` 双配置 `zig test` + `zig build test`）。本节回答「会影响性能吗？」。
+
+### 1. 提交清单
+
+| # | commit | 内容 |
+|---|---|---|
+| 0 | `4726740` | 消除三处对象循环顶部冗余 `peek()`（perf 基线，对冲后续严格性开销） |
+| 1 | `f6bc4e3` | `__metadata__` 读侧：`SafeTensorsFile.metadata` + `getMetadata(key)` |
+| 2 | `e28a044` | 写侧 `serializeTensorsWithMetadata` + 拒绝保留名 `"__metadata__"` |
+| 3 | `7699a1b` | 拒绝重复 `dtype`/`shape`/`data_offsets` 字段 |
+| 4 | `b78e301` | `skipValue` 严格迭代 JSON 校验（括号栈 + 状态机，不递归） |
+| 5 | `8e5b289` | header UTF-8 + 裸控制字符拒绝（std SIMD + SIMD 控制字符扫描） |
+| 6 | `e6b46fa` | `parseJsonUint` 拒 `-`/前导零、溢出归一化 `InvalidHeader` |
+| 7 | `90d0a3c` | 零维张量也约束非零维乘积（`n` 初值 `dtype.size()`） |
+| 8 | `5b4be64` | 序列化拒绝重复输入名（按名排序查重 + 稳定 O(n) 计数分区） |
+
+### 2. 测量口径
+
+- 探针：`/tmp/opencode/core_parity/bench_pair.zig`，6 负载——`5×2MB ser`、`5×2MB de`（官方式短名）、`1000t short de`、`10000t short de`、`10000t ser`、`1000t +meta/extra`（含 `__metadata__` 与未知属性 `extra`）。
+- 单进程配对 A/B：A/B 两变体在同一进程内逐子轮交错、轮转先后方向，`c_allocator`，`deserialize+deinit` / `serialize+free` 全计入计时，`doNotOptimizeAway` 防死代码消除；每负载 4 轮 × 16 子轮取中位。
+- 绑核 `taskset -c 12`，每对 **3 次独立进程运行**，表内为 3 次运行配对节省百分比的中位数（正 = 后者更快），方括号为 3 次运行 min–max。
+- 复现：`run_ab.sh <A-ref> <B-ref> 3`（`/tmp/opencode/core_parity/`）；原始输出 `campaign2.txt`（0–7 项）+ `step8f_vs_parent.txt` / `step8f_cumulative.txt`（第 8 项修正后）。
+- **噪声说明**：配对交错能压掉 CPU 频率/调度漂移，但**不能消除代码布局差异**（指令缓存/对齐）对未改动热路径的影响。因此凡某提交逻辑上不触碰的路径出现 ±2–4% 摆动（如第 8 项只改序列化、其反序列化却 ±3%），应视为布局噪声而非真实因果。稳健信号以「累计 vs 基线」与「跨两轮 campaign 方向一致」为准。
+
+### 3. 逐项 vs 直接父提交（median-based saved%，3 轮中位数 [min,max]）
+
+| 项 (commit vs parent) | 5×2MB ser | 5×2MB de | 1000t de | 10000t de | 10000t ser | 1000t meta/extra |
+|---|---|---|---|---|---|---|
+| 0 `4726740` vs `2e43190` | +0.30% | **+6.94%** [+5.1,+8.4] | **+6.87%** | **+7.18%** | −0.03% | +4.92% |
+| 1 `f6bc4e3` vs `4726740` | +0.47% | −1.99% | +0.00% | −0.48% | +0.14% | −1.88% |
+| 2 `e28a044` vs `f6bc4e3` | +0.27% | +3.49% | +1.56% | +2.21% | +0.24% | +1.07% |
+| 3 `7699a1b` vs `e28a044` | −1.81% | +5.13% | +4.72% | +4.10% | +0.11% | +2.56% |
+| 4 `b78e301` vs `7699a1b` | +1.63% | +3.73% | +2.49% | +2.49% | +0.19% | **−9.82%** [−9.9,−9.7] |
+| 5 `8e5b289` vs `b78e301` | −0.45% | **−3.73%** | **−3.46%** | **−3.56%** | +0.05% | −0.79% |
+| 6 `e6b46fa` vs `8e5b289` | +0.36% | +3.25% | −0.33% | +0.01% | +0.02% | +2.62% |
+| 7 `90d0a3c` vs `e6b46fa` | −0.66% | −1.71% | −0.07% | −0.83% | +0.18% | +1.00% |
+| 8 `5b4be64` vs `90d0a3c` | −0.35% | +3.35% | +2.28% | +3.29% | **+0.03%** | +2.79% |
+
+### 4. 累计 vs 基线 `2e43190`（median-based saved%，3 轮中位数）
+
+| commit | 5×2MB ser | 5×2MB de | 1000t de | 10000t de | 10000t ser | 1000t meta/extra |
+|---|---|---|---|---|---|---|
+| 0 `4726740` | +0.57% | +5.29% | +5.85% | +7.11% | +0.23% | +5.04% |
+| 1 `f6bc4e3` | −0.56% | +6.83% | +12.22% | +12.15% | +0.07% | +9.05% |
+| 2 `e28a044` | +0.05% | +10.08% | +12.68% | +12.27% | +0.99% | +11.12% |
+| 3 `7699a1b` | +0.48% | +8.76% | +9.33% | +7.81% | −0.64% | +7.90% |
+| 4 `b78e301` | +0.20% | +10.06% | +10.24% | +10.95% | +0.20% | +1.08% |
+| 5 `8e5b289` | +0.33% | +4.80% | +6.47% | +6.65% | −0.18% | −4.33% |
+| 6 `e6b46fa` | +0.63% | +5.03% | +7.01% | +7.21% | −0.71% | −9.07% |
+| 7 `90d0a3c` | −0.07% | +3.25% | +4.27% | +5.14% | −0.38% | −9.56% |
+| **8 `5b4be64`（HEAD）** | **−0.94%** | **+3.25%** | **+6.04%** | **+4.91%** | **+0.19%** | **−5.72%** |
+
+min-based saved%（3 轮中位数，累计 vs 基线）：HEAD `5b4be64` 为 `5×2MB ser −0.33% / 5×2MB de +0.00% / 1000t de +6.35% / 10000t de +5.78% / 10000t ser +0.09% / meta/extra −5.87%`。
+
+### 5. 归因与「会影响性能吗？」结论
+
+**序列化：基本零影响。** 全程 `5×2MB ser` 与 `10000t ser` 累计都在 ±1% 噪声内（HEAD `+0.19%` / `−0.94%`）。唯一改序列化热路径的是第 8 项查重：最初「相邻查重」写法虽快但**不完备**（漏检非相邻/跨 dtype 重名，`enable_sort=false` 时全漏），改为「按名排序查重 + 稳定 O(n) 按尺寸计数分区」后，一次比较排序取代原排序、分区仅 O(n)，`10000t ser` 实测 **+0.03%（vs 父）/ +0.19%（累计）**，正确性与性能兼得。
+
+**反序列化（标准文件）：净更快。** HEAD 相对基线 `5×2MB de +3.25%`、`1000t de +6.04%`、`10000t de +4.91%`。原因是第 0 项消除循环顶部冗余 `peek()` 带来 **+5–7%**（两轮 campaign 方向一致），足以覆盖后续严格性校验的开销。
+
+**反序列化（含未知属性/元数据）：有可量化代价，属预期。** `1000t +meta/extra` 累计 **−5.72%**，来自两处真实新增工作：
+- 第 4 项 `skipValue` 严格化：未知属性值从「盲目跳过」变为「完整 JSON 校验」，该负载单项 **−9.8%**（两轮一致，是最主要的真实成本）；
+- 第 1/2 项 metadata 从「跳过」变为「解析 + 存表 + 键值 UTF-8 校验」。
+标准官方文件不含未知属性，走不到这条路径，故不受影响。
+
+**其余严格性项的真实开销很小：** 第 5 项 UTF-8 + 控制字符整头线性扫描约 **−3.5%** 反序列化（std SIMD 已是最快写法，手写逐字节 UTF-8 校验实测反而慢 ~25%）；第 3/6/7 项都是每字段几个分支/一次初值改动，单项在噪声内。
+
+**一句话结论：** 对标准 safetensors 文件，本轮对齐后**序列化不变、反序列化反而更快（+3–6%）**；只有「带非法/未知属性或需严格校验」的输入才付出个位数百分比的校验成本——这正是用性能换正确性与 DoS 防护的预期取舍，且第 0 项已预先对冲了大部分开销。
+
+### 6. 附录 A 十五组向量三方复核（修复后）
+
+用附录 A 的十六进制样本生成 `.bin`，分别在官方 Rust（`8265111`）、官方 Python 0.8.0、本仓库 HEAD 上运行 `deserialize` + 逐名 `get`：
+
+| 样本 | Rust | Python 0.8.0 | Zig HEAD | 对齐项 |
+|---|---|---|---|---|
+| `01_N54_unpadded` | OK | OK | ERR `IncompleteBuffer` | 优先级 3（本轮不动） |
+| `02_N54_data_at_56` | ERR | ERR | OK | 优先级 3（本轮不动） |
+| `03_metadata_null` | OK | OK | ERR `InvalidHeader` | 优先级 3（本轮不动） |
+| `04_dup_dtype_same` | ERR | ERR | **ERR `InvalidHeader`** | 3 `7699a1b` ✅ |
+| `05_dup_shape_overwrite` | ERR | ERR | **ERR `InvalidHeader`** | 3 `7699a1b` ✅ |
+| `06_unknown_arr_trailing_comma` | ERR | ERR | **ERR `InvalidHeader`** | 4 `b78e301` ✅ |
+| `07_unknown_missing_colon` | ERR | ERR | **ERR `InvalidHeader`** | 4 `b78e301` ✅ |
+| `08_unknown_invalid_number` | ERR | ERR | **ERR `InvalidHeader`** | 4 `b78e301` ✅ |
+| `09_raw_tab_in_name` | ERR | ERR | **ERR `InvalidHeader`** | 5 `8e5b289` ✅ |
+| `10_raw_nul_in_name` | ERR | ERR | **ERR `InvalidHeader`** | 5 `8e5b289` ✅ |
+| `11_invalid_utf8_in_name` | ERR | ERR | **ERR `InvalidHeader`** | 5 `8e5b289` ✅ |
+| `12_neg_zero_shape` | ERR | ERR | **ERR `InvalidHeader`** | 6 `e6b46fa` ✅ |
+| `13_inner_unaligned_f32` | OK | OK | deserialize OK，`get("b")` ERR `UnalignedTensor` | 保留 `get()` 对齐检查（本轮不动） |
+| `14_zero_dim_2pow62` | ERR | ERR | **ERR `TensorShapeOverflow`** | 7 `90d0a3c` ✅ |
+| `15_empty_name` | OK | OK | deserialize/get OK，序列化拒空名 | 优先级 3（本轮不动） |
+
+写侧互通另验证：Zig `serializeTensorsWithMetadata` 产出的文件（乱序输入 + metadata）被 Rust 与 Python 正确读回（张量按官方序、metadata 键字典序）；Rust 写出的含 metadata 文件 Zig 亦正确读回。重复输入名 Zig 返回干净的 `DuplicateTensorName`（官方 Rust `serialize` 对重复名实际会 panic，Zig 更安全）。原始三方输出见 `/tmp/opencode/diff_test2/{zig,rust,py}_cases.txt`。

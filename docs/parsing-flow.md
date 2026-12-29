@@ -10,6 +10,15 @@
 > - `__metadata__` 严格校验为 string→string 且键唯一（清单 1.9）。
 > - 元数据统一由单线程非原子 `BumpArena` 分配，序列化输出单次分配（清单 2.3b、2.1）；排序改用 pdq + O(n) 有序快检（清单 2.2）。
 > - 名字零拷贝借用已落地（`a1114ad`）：无转义名直接借用 header 切片，含转义名才解码分配；所有名字一律视为借用 buffer（见下文所有权约定）。
+>
+> **核心包功能对齐后的进一步变更（`4726740`..`5b4be64`，详见 [rust-feature-parity.md](./rust-feature-parity.md) §6 与 [optimizations.md](./optimizations.md) 本轮记录）**：
+> - `__metadata__` 不再跳过：解析为 string→string 表存入 `SafeTensorsFile.metadata`（键唯一、UTF-8 校验），可用 `getMetadata(key)` 查询；键值与名字一样可借用 buffer。写侧新增 `serializeTensorsWithMetadata`。
+> - `skipValue()` 不再是「按括号深度计数跳过」，而是**严格的迭代 JSON value 状态机**（括号栈 + `expect_key/expect_value/expect_colon/after_value` 状态，字符串校验转义/控制字符，数字校验 RFC 8259 语法）；仍不递归，深嵌套不栈溢出。未知属性值非法（尾逗号、缺冒号、`1.2.3` 等）现在报 `InvalidHeader`。
+> - header 整体先做一次 UTF-8 + 裸控制字符校验（`isValidHeaderText`，SIMD）；字符串 token 内裸 `\t/\n/\r` 也拒绝。
+> - 已知字段 `dtype`/`shape`/`data_offsets` 重复出现报 `InvalidHeader`；`parseJsonUint` 拒绝 `-`/前导零并把溢出等错误归一化为 `InvalidHeader`。
+> - 零维张量也约束非零维乘积（`n` 初值为 `dtype.size()`），对齐官方 `bitsize().checked_mul` 折叠。
+> - 序列化拒绝重复输入名（`DuplicateTensorName`）与保留名 `"__metadata__"`（`InvalidTensorName`）。
+> - 三处对象循环不再在循环顶部 `peek()`（分隔符只在每轮末尾检查一次），反序列化因此更快。
 
 ## 0. 文件格式
 
@@ -63,13 +72,13 @@ padded_header_size = (63 + 7) & ~7 = 64
 
 1. `expectToken(.ObjectBegin)` 吃掉外层 `{`。
 2. **外层循环**读 key：`nextToken()` 得到字符串 token，`tokenString()` 返回原 buffer 上的切片 `"weights"`（零拷贝）。
-   - 若 key 是 `"__metadata__"` → `expectToken(.Colon)` 后 `skipValue()` 整段跳过，不保留。
+   - 若 key 是 `"__metadata__"` → `expectToken(.Colon)` 后解析 string→string 表（键唯一、UTF-8 校验），存入 `SafeTensorsFile.metadata`，不作为张量。
 3. `expectToken(.Colon)` → `expectToken(.ObjectBegin)` 进入张量对象。
 4. **内层循环**按属性名分发：
    - `"dtype"` → 读字符串 `"F32"` → `Dtype.fromString` 线性比对得到 `.f32`；
    - `"shape"` → 读 `[`，逐个 `std.fmt.parseInt(usize, ..., 10)` 进 `ArrayList(usize)`，遇 `]` 结束，`toOwnedSlice` 得到 `[2,2]`；
    - `"data_offsets"` → 读 `[0,16]`，两个 `parseInt` 得 `start=0, end=16`；
-   - 未知属性 → 打印调试信息后 `skipValue()` 跳过（调试输出属残留副作用，见优化清单 1.6）。
+   - 未知属性 → `skipValue(allocator)` 严格迭代校验后跳过（非法 JSON 值报 `InvalidHeader`；调试输出已移除，见优化清单 1.6）。
 5. 四个字段（dtype/shape/start/end）齐全且 `start <= end` → 构造 `TensorInfo`：
    - `name`：`unescapeOrBorrow`——无转义直接借用 header 切片（零分配），有转义才走 `unescapeDupe` 解码分配；
    - `shape`：接管已分配的 `[2,2]`；
@@ -87,7 +96,7 @@ padded_header_size = (63 + 7) & ~7 = 64
 | `nextToken()` | 前进并切出 token：单字符符号、字符串（扫到结束引号）、数字（`0-9 . e E + -`）、`true/false/null` |
 | `tokenString()` | 返回当前 token 的原始切片（字符串去掉两端引号），不分配；张量名随后由 `unescapeOrBorrow` 处理（无转义直接借用，有转义才解码分配） |
 | `expectToken()` | `nextToken()` 后比对类型，不符返回 `Error.InvalidHeader` |
-| `skipValue()` | 按大括号/中括号深度递归跳过整个值，用于 `__metadata__` 和未知属性 |
+| `skipValue(allocator)` | 严格迭代 JSON value 状态机（括号栈 + 状态），校验后跳过整个值，用于未知属性；不递归，深嵌套不栈溢出 |
 
 ## 3. 组装结果（`src/root.zig:295`）
 
