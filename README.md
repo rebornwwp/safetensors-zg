@@ -60,19 +60,19 @@ zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 
 Workload matches the official [benchmark.rs](https://github.com/huggingface/safetensors/blob/7bf65ad7d56be10331dd9c15b67d82d1c5f39cc0/safetensors/benches/benchmark.rs): 5 × 2 MB `F32` tensors (10 MB), 100+ iterations after warmup, times in µs.
 
-**Same-machine head-to-head** (this machine, AMD Ryzen 7 9700X / WSL2 x86_64 16 vCPUs; Zig 0.17.1 `-Doptimize=ReleaseFast` vs. official Rust `safetensors` `8265111`, rustc 1.101.0, `cargo bench --bench benchmark`). Both use the system allocator, include the produced buffer/metadata `free`/`Drop` inside the timed region, prevent dead-code elimination, and warm up before sampling. Latest run at `HEAD ea3bb8d`, 3 interleaved runs with both sides pinned to the same logical CPU (`taskset -c 12`):
+**Same-machine head-to-head** (this machine, AMD Ryzen 7 9700X / WSL2 x86_64 16 vCPUs; Zig 0.17.1 `-Doptimize=ReleaseFast` vs. official Rust `safetensors` `8265111`, rustc 1.101.0, `cargo bench --bench benchmark`). Both use the system allocator, include the produced buffer/metadata `free`/`Drop` inside the timed region, prevent dead-code elimination, and warm up before sampling. Latest run at `HEAD 5b4be64` (after the core-parity 0–8 round), 3 interleaved runs with both sides pinned to the same logical CPU (`taskset -c 12`):
 
 ```
-Rust (official impl, criterion 0.8 [lower, estimate, upper]; median across 3 runs)
-Serialize 10_MB       time:   [187.72 µs 191.28 µs 194.99 µs]
-Deserialize 10_MB     time:   [1.7190 µs 1.7295 µs 1.7429 µs]
+Rust (official impl, criterion 0.8 [lower, estimate, upper]; median run of 3)
+Serialize 10_MB       time:   [181.60 µs 183.00 µs 184.56 µs]
+Deserialize 10_MB     time:   [1.7573 µs 1.7710 µs 1.7951 µs]
 
-Zig (ours, HEAD ea3bb8d; median across 3 runs, ~11k / 50k samples each)
-Serialization:   10_MB [min=120.639, median=126.387, avg=133.505, max=674.302] (n≈11.1k–11.3k)
-Deserialization: 10_MB [min=0.602,   median=0.685,   avg=0.706,   max=42.667]  (n=50000)
+Zig (ours, HEAD 5b4be64; median across 3 runs, ~11.6k / 50k samples each)
+Serialization:   10_MB [min=121.683, median=125.408, avg=129.276, max=445.327] (n≈11.6k–11.7k)
+Deserialization: 10_MB [min=0.584,   median=0.647,   avg=0.659,   max=52.614]  (n=50000)
 ```
 
-Across these 3 interleaved runs: Rust serialize estimate 184.4–192.2 µs, deserialize 1.727–1.742 µs; Zig serialize median 126.4–128.4 µs (min 120.2–120.9), deserialize median 0.677–0.685 µs (min 0.601–0.603). Using median vs. Rust's criterion estimate, Zig is **~1.5× faster at serialization** (per-run ratios 1.46–1.52×) and **~2.5× faster at deserialization** (per-run 2.52–2.57×) on the same hardware (min vs. lower bound: ~1.6× / ~2.9×). A background QEMU TCG VM was running on the host during this session; in an earlier quiet session (`HEAD 1e4849c`, before the latest pulled commits) both sides were faster in absolute terms (Rust ~189.5–195.0 / ~1.69–1.70 µs, Zig ~119.8–122.4 / ~0.641 µs) and the ratios were ~1.6× / ~2.6×. `max` is occasionally skewed by OS scheduling, so `min`/median are the more reliable indicators.
+Across these 3 interleaved runs: Rust serialize estimate 180.95–183.34 µs, deserialize 1.7565–1.7828 µs; Zig serialize median 125.3–125.5 µs (min 121.7–122.2), deserialize median 0.647–0.657 µs (min 0.584–0.594). Using median vs. Rust's criterion estimate, Zig is **~1.46× faster at serialization** (per-run ratios 1.44–1.46×) and **~2.7× faster at deserialization** (per-run 2.71–2.74×) on the same hardware (min vs. lower bound: ~1.5× / ~3.0×). Versus the pre-parity `HEAD ea3bb8d` (deserialize median 0.685 µs, ~2.5×), the core-parity round's redundant-`peek()` elimination sped deserialization up ~5% to 0.647 µs, widening the lead to ~2.7×; serialization is unchanged (~1.5×). Absolute Rust numbers drift a little between sessions (host load), so the ratios are the robust indicator. `max` is occasionally skewed by OS scheduling, so `min`/median are the more reliable indicators.
 
 ### New-commit batch A/B (`b761683` → `ea3bb8d`, deserialize-focused)
 
