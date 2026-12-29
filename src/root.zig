@@ -681,10 +681,12 @@ fn parseHeaderWithMetadata(json: []const u8, allocator: std.mem.Allocator) !Pars
                 try scanner.expectToken(.Colon);
 
                 if (std.mem.eql(u8, prop_name, "dtype")) {
+                    if (dtype != null) return Error.InvalidHeader;
                     const dtype_token = try scanner.nextToken();
                     if (dtype_token != .String) return Error.InvalidHeader;
                     dtype = try Dtype.fromString(scanner.tokenString());
                 } else if (std.mem.eql(u8, prop_name, "shape")) {
+                    if (shape != null) return Error.InvalidHeader;
                     try scanner.expectToken(.ArrayBegin);
 
                     // Count and parse dims
@@ -709,6 +711,7 @@ fn parseHeaderWithMetadata(json: []const u8, allocator: std.mem.Allocator) !Pars
                     }
                     shape = try dimensions.toOwnedSlice(allocator);
                 } else if (std.mem.eql(u8, prop_name, "data_offsets")) {
+                    if (start_offset != null or end_offset != null) return Error.InvalidHeader;
                     try scanner.expectToken(.ArrayBegin);
 
                     // Get start offset
@@ -2051,6 +2054,32 @@ test "serializeTensorsWithMetadata with empty or null metadata matches serialize
     const with_null = try serializeTensorsWithMetadata(&tensors, null, a);
     defer a.free(with_null);
     try std.testing.expectEqualSlices(u8, plain, with_null);
+}
+
+test "duplicate required tensor fields are rejected" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        // Duplicate dtype (same and different values)
+        "{\"w\":{\"dtype\":\"F32\",\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,4]}}",
+        // Duplicate shape (including the overwrite case serde_json rejects)
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"shape\":[1],\"data_offsets\":[0,4]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"shape\":[1],\"data_offsets\":[0,4]}}",
+        // Duplicate data_offsets
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4],\"data_offsets\":[0,4]}}",
+    };
+    for (cases) |header| {
+        const buf = try testBuffer(a, header, 4);
+        defer a.free(buf);
+        try std.testing.expectError(Error.InvalidHeader, SafeTensorsFile.deserialize(buf, a));
+    }
+    // Repeated unknown properties are still ignored, matching serde_json.
+    const ok = try testBuffer(a,
+        "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1],\"extra\":1,\"extra\":2}}", 1);
+    defer a.free(ok);
+    var f = try SafeTensorsFile.deserialize(ok, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 1), (try f.get("w")).data.len);
 }
 
 test "serializeTensors rejects reserved __metadata__ tensor name" {
