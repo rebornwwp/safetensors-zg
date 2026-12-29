@@ -602,11 +602,12 @@ pub const SafeTensorsFile = struct {
     }
 };
 
-/// Parse a JSON unsigned integer. Rejects leading zeros ("01"), which are
-/// invalid JSON (serde_json rejects them); std.fmt.parseInt alone accepts them.
+/// Parse a JSON unsigned integer. Rejects leading zeros ("01") and negative
+/// numbers ("-0"), which serde_json rejects for usize fields, and normalizes
+/// all parse failures (overflow, non-digit chars) to `Error.InvalidHeader`.
 inline fn parseJsonUint(s: []const u8) !usize {
-    if (s.len > 1 and s[0] == '0') return Error.InvalidHeader;
-    return std.fmt.parseInt(usize, s, 10);
+    if (s.len == 0 or s[0] == '-' or (s.len > 1 and s[0] == '0')) return Error.InvalidHeader;
+    return std.fmt.parseInt(usize, s, 10) catch return Error.InvalidHeader;
 }
 
 const ParsedHeader = struct {
@@ -2325,6 +2326,24 @@ test "serializeTensorsWithMetadata with empty or null metadata matches serialize
     const with_null = try serializeTensorsWithMetadata(&tensors, null, a);
     defer a.free(with_null);
     try std.testing.expectEqualSlices(u8, plain, with_null);
+}
+
+test "negative and overflowing integers are rejected as invalid headers" {
+    const a = std.testing.allocator;
+    const cases = [_][]const u8{
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[-0],\"data_offsets\":[0,0]}}", // Appendix A #12
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[-1],\"data_offsets\":[0,4]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[-0,4]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,-1]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[1e2],\"data_offsets\":[0,4]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[18446744073709551616],\"data_offsets\":[0,4]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,18446744073709551616]}}",
+    };
+    for (cases) |header| {
+        const buf = try testBuffer(a, header, 4);
+        defer a.free(buf);
+        try std.testing.expectError(Error.InvalidHeader, SafeTensorsFile.deserialize(buf, a));
+    }
 }
 
 test "duplicate required tensor fields are rejected" {
