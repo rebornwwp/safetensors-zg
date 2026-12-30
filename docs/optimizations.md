@@ -411,9 +411,9 @@ Deserialization: min 0.531–0.551 µs  median 0.641 µs        avg 0.660–0.67
 3. **`e372815` 迭代 `skipValue`**：只影响未知对象属性的跳过路径，本批标准负载（无未知属性）不触发，价值在于修复深嵌套恶意输入的栈溢出 DoS，热路径无直接收益也无独立成本。
 4. **`ad5b569` 严格 JSON 有真实热路径代价**：与预分配基线相比，反序列化慢 **~1.4–2.4%**（median-based），5 张量 min-based 慢 **~3.6%**。原因见 §5 归因。正因为这笔开销，`a1114ad` 名字借用带来的收益（单独隔离为 **+1.5%（短名）/ +3.1%（长名）**，与 macOS 实测 ~3.6–4.9% 方向一致、略低是因为本探针基线更精简）在小头部/短名上大部分被抵消，最终 HEAD 对 5 张量净收益为 **0%**、对 1000 张量净收益约 **+1% 左右（min-based +0.3~1.0%）**。
 5. **10,000 张量大头部净收益明确**：HEAD 比拉取前快 **~9.5–10.4%**（median-based），`min-of-mins` 也稳定省 **~9–10%**。
-6. **存在零行为代价的 ~7.5–9% 解析器提速空间（未落地）**：探针 `head_z` 在保持严格 JSON（拒绝尾逗号/前导零）与名字零拷贝借用的全部语义下，比当前 HEAD 快 **7.4–9.0%**（5 张量也省 **8.2%**，0.616 → 0.566 µs）。该探针尚未写入仓库源码，留待用户确认后单独提交。
+6. **零行为代价的 ~7.5–9% 解析器提速空间【已落地 `4726740`】**：探针 `head_z` 在保持严格 JSON（拒绝尾逗号/前导零）与名字零拷贝借用的全部语义下，比当时 HEAD 快 **7.4–9.0%**（5 张量也省 **8.2%**，0.616 → 0.566 µs）。该写法已作为核心包第 0 项 `4726740`「消除三处对象循环顶部冗余 `peek()`」写入 `src/root.zig`（`inline parseJsonUint` + 分隔符只在每轮末尾检查一次），见文末「核心包功能对齐」附录第 0 项实测（反序列化 +5–7%）。
 
-### 5. 归因与「零额外 `peek()`」修复方案（已在 `/tmp` 探针验证）
+### 5. 归因与「零额外 `peek()`」修复方案（探针验证后已落地 `4726740`）
 
 #### 5.1 `ad5b569` 为什么变慢
 
@@ -446,7 +446,7 @@ Deserialization: min 0.531–0.551 µs  median 0.641 µs        avg 0.660–0.67
 
 - 单测：`strict_z`（基于 `ad5b569`）`zig test` **37/37 通过**；`head_z`（基于 `ea3bb8d`）`zig test` **38/38 通过**（含既有的尾逗号、前导零、`__metadata__` 严格性、空 header `{}`、空 `__metadata__`、名字借用指针归属等全部回归测试）。若合入仓库，应额外补一条「`,}` 拒绝路径不依赖循环顶部 `peek` 但错误类型不变」的断言（现有测试已覆盖，补一条更明确的多属性尾随逗号用例亦可）。
 - 性能：该写法不仅抵消了 `ad5b569` 的全部回退，还因为**每个属性少一次循环顶部 `skipWhitespace()`/token 分支**，使得严格 JSON 版本（`strict_z`）反而比不做严格检查的 `65ec331` 还快 **6–8%**。
-- 建议（待用户决定，不擅自改源码）：将 §5.2 的循环结构与 `parseJsonUint` 调整作为独立性能提交落到 `src/root.zig`（保持 `e372815` 的迭代 `skipValue` 与 `a1114ad` 的名字借用不变），并同步在 `docs/optimizations.md` 勾选落地记录。
+- 【已落地 `4726740`】§5.2 的循环结构与 `parseJsonUint` 调整已作为核心包第 0 项独立性能提交落到 `src/root.zig`（保持 `e372815` 的迭代 `skipValue` 与 `a1114ad` 的名字借用不变）；实测见文末「核心包功能对齐」附录第 0 项（反序列化 +5–7%，对冲后续严格性开销）。
 
 ---
 
@@ -527,9 +527,9 @@ min-based saved%（3 轮中位数，累计 vs 基线）：HEAD `5b4be64` 为 `5�
 
 | 样本 | Rust | Python 0.8.0 | Zig HEAD | 对齐项 |
 |---|---|---|---|---|
-| `01_N54_unpadded` | OK | OK | ERR `IncompleteBuffer` | 优先级 3（本轮不动） |
-| `02_N54_data_at_56` | ERR | ERR | OK | 优先级 3（本轮不动） |
-| `03_metadata_null` | OK | OK | ERR `InvalidHeader` | 优先级 3（本轮不动） |
+| `01_N54_unpadded` | OK | OK | ~~ERR `IncompleteBuffer`~~ **OK** | review 轮 C1 `a081c03` ✅ |
+| `02_N54_data_at_56` | ERR | ERR | ~~OK~~ **ERR `IncompleteBuffer`** | review 轮 C1 `a081c03` ✅ |
+| `03_metadata_null` | OK | OK | ~~ERR `InvalidHeader`~~ **OK**（metadata 为空） | review 轮 I5 `6383c1f` ✅ |
 | `04_dup_dtype_same` | ERR | ERR | **ERR `InvalidHeader`** | 3 `7699a1b` ✅ |
 | `05_dup_shape_overwrite` | ERR | ERR | **ERR `InvalidHeader`** | 3 `7699a1b` ✅ |
 | `06_unknown_arr_trailing_comma` | ERR | ERR | **ERR `InvalidHeader`** | 4 `b78e301` ✅ |
@@ -539,8 +539,10 @@ min-based saved%（3 轮中位数，累计 vs 基线）：HEAD `5b4be64` 为 `5�
 | `10_raw_nul_in_name` | ERR | ERR | **ERR `InvalidHeader`** | 5 `8e5b289` ✅ |
 | `11_invalid_utf8_in_name` | ERR | ERR | **ERR `InvalidHeader`** | 5 `8e5b289` ✅ |
 | `12_neg_zero_shape` | ERR | ERR | **ERR `InvalidHeader`** | 6 `e6b46fa` ✅ |
-| `13_inner_unaligned_f32` | OK | OK | deserialize OK，`get("b")` ERR `UnalignedTensor` | 保留 `get()` 对齐检查（本轮不动） |
+| `13_inner_unaligned_f32` | OK | OK | deserialize OK，`get("b")` ERR `UnalignedTensor` | 有意保留 `get()` 对齐检查（空张量跳过检查 `8800254`） |
 | `14_zero_dim_2pow62` | ERR | ERR | **ERR `TensorShapeOverflow`** | 7 `90d0a3c` ✅ |
-| `15_empty_name` | OK | OK | deserialize/get OK，序列化拒空名 | 优先级 3（本轮不动） |
+| `15_empty_name` | OK | OK | deserialize/get OK，~~序列化拒空名~~ **序列化允许空名** | review 轮 I4 `fd85386` ✅ |
+
+> 注：本表 Zig 列原为核心包轮 HEAD `5b4be64` 的快照；删除线标注为后续 review 轮（至 `365941c`）修复后的行为，与 [rust-feature-parity.md](./rust-feature-parity.md) 附录 A 一致。
 
 写侧互通另验证：Zig `serializeTensorsWithMetadata` 产出的文件（乱序输入 + metadata）被 Rust 与 Python 正确读回（张量按官方序、metadata 键字典序）；Rust 写出的含 metadata 文件 Zig 亦正确读回。重复输入名 Zig 返回干净的 `DuplicateTensorName`（官方 Rust `serialize` 对重复名实际会 panic，Zig 更安全）。原始三方输出见 `/tmp/opencode/diff_test2/{zig,rust,py}_cases.txt`。

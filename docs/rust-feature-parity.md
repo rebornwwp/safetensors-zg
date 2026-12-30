@@ -390,7 +390,7 @@ for name, h in cases.items():
 | `10_raw_nul_in_name` | ERR（control character） | ERR（同族 JSON 语法错误） | ~~OK，名字含 `0x00`~~ **ERR `InvalidHeader`**（`8e5b289`） |
 | `11_invalid_utf8_in_name` | ERR `InvalidHeader(utf8)` | ERR `invalid utf-8 sequence` | ~~OK，名字含 `0xFF`~~ **ERR `InvalidHeader`**（`8e5b289`） |
 | `12_neg_zero_shape` | ERR（`-0.0` 非 `usize`） | ERR | ~~OK，`shape=[0]`~~ **ERR `InvalidHeader`**（`e6b46fa`） |
-| `13_inner_unaligned_f32` | OK，`tensor("b")` 成功 | OK（`numpy.load` 实测返回 `34353637`） | `deserialize` OK，`get("a")` OK，`get("b")` ERR `UnalignedTensor`（保留 `get()` 对齐检查，本轮不动） |
+| `13_inner_unaligned_f32` | OK，`tensor("b")` 成功 | OK（`numpy.load` 实测返回 `34353637`） | `deserialize` OK，`get("a")` OK，`get("b")` ERR `UnalignedTensor`（有意保留 `get()` 对齐检查；空张量跳过检查 `8800254`） |
 | `14_zero_dim_2pow62` | ERR `ValidationOverflow` | ERR | ~~OK，0 字节张量~~ **ERR `TensorShapeOverflow`**（`90d0a3c`） |
 | `15_empty_name` | OK | OK（`keys=['']`） | `deserialize` OK，`get("")` OK；空名序列化已允许（`fd85386`），load→re-save 往返一致 |
 
