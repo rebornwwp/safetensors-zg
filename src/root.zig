@@ -568,9 +568,10 @@ pub const SafeTensorsFile = struct {
         if (end > self.raw_data.len) return Error.IncompleteBuffer;
 
         // The spec requires alignment to the dtype's own size
-        // (e.g. 4 for F32), not to 8 bytes for every dtype.
+        // (e.g. 4 for F32), not to 8 bytes for every dtype. Empty tensors read
+        // no bytes, so (like the official reader) they skip the alignment check.
         const data_start_addr = @intFromPtr(self.raw_data.ptr) + start;
-        if (data_start_addr % info.dtype.size() != 0) return Error.UnalignedTensor;
+        if (start != end and data_start_addr % info.dtype.size() != 0) return Error.UnalignedTensor;
 
         return TensorView{
             .info = info,
@@ -2766,6 +2767,24 @@ test "load then resave of an official multi-dim file is byte-identical" {
     const out = try serializeTensors(&resaved, a);
     defer a.free(out);
     try std.testing.expectEqualSlices(u8, buf, out);
+}
+
+test "get returns empty tensor without alignment check" {
+    const a = std.testing.allocator;
+    // Unpadded N=57 places the (empty) F32 data at file offset 65, an odd
+    // address. Official returns the empty slice without an alignment check;
+    // no bytes are read, so get() must not reject it.
+    const json = "{\"t\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}}";
+    const n = 57;
+    var backing: [8 + n]u8 align(8) = undefined;
+    const buf = backing[0..];
+    std.mem.writeInt(u64, buf[0..8], n, .little);
+    @memcpy(buf[8 .. 8 + json.len], json);
+    @memset(buf[8 + json.len .. 8 + n], ' ');
+    var f = try SafeTensorsFile.deserialize(buf, a);
+    defer f.deinit();
+    const v = try f.get("t");
+    try std.testing.expectEqual(@as(usize, 0), v.data.len);
 }
 
 test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
