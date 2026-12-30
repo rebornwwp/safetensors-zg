@@ -683,30 +683,35 @@ fn parseHeaderWithMetadata(json: []const u8, allocator: std.mem.Allocator) !Pars
         if (std.mem.eql(u8, tensor_name, "__metadata__")) {
             // Spec: a free-form string-to-string map; no other JSON values or
             // duplicate keys are allowed, and the key itself must be unique.
+            // Official's Option<UniqueMap> also accepts null as "no metadata".
             if (seen_metadata) return Error.InvalidMetadata;
             seen_metadata = true;
-            try scanner.expectToken(.ObjectBegin);
-            const meta_empty = (try scanner.peek() == .ObjectEnd);
-            if (meta_empty) {
-                _ = try scanner.nextToken(); // empty metadata '{}'
-            }
-            while (!meta_empty) {
-                const key_token = try scanner.nextToken();
-                if (key_token != .String) return Error.InvalidMetadata;
-                const key = try unescapeOrBorrow(allocator, scanner.tokenString());
-                try scanner.expectToken(.Colon);
-                if (try scanner.nextToken() != .String) return Error.InvalidMetadata;
-                const value = try unescapeOrBorrow(allocator, scanner.tokenString());
-                const gop = try metadata.getOrPut(allocator, key);
-                if (gop.found_existing) return Error.InvalidMetadata;
-                gop.value_ptr.* = value;
-                if (try scanner.peek() == .Comma) {
-                    _ = try scanner.nextToken(); // consume ','
-                } else if (try scanner.peek() == .ObjectEnd) {
-                    _ = try scanner.nextToken(); // consume '}'
-                    break;
-                } else {
-                    return Error.InvalidMetadata;
+            if (try scanner.peek() == .Null) {
+                _ = try scanner.nextToken(); // null = absent metadata
+            } else {
+                if (try scanner.nextToken() != .ObjectBegin) return Error.InvalidMetadata;
+                const meta_empty = (try scanner.peek() == .ObjectEnd);
+                if (meta_empty) {
+                    _ = try scanner.nextToken(); // empty metadata '{}'
+                }
+                while (!meta_empty) {
+                    const key_token = try scanner.nextToken();
+                    if (key_token != .String) return Error.InvalidMetadata;
+                    const key = try unescapeOrBorrow(allocator, scanner.tokenString());
+                    try scanner.expectToken(.Colon);
+                    if (try scanner.nextToken() != .String) return Error.InvalidMetadata;
+                    const value = try unescapeOrBorrow(allocator, scanner.tokenString());
+                    const gop = try metadata.getOrPut(allocator, key);
+                    if (gop.found_existing) return Error.InvalidMetadata;
+                    gop.value_ptr.* = value;
+                    if (try scanner.peek() == .Comma) {
+                        _ = try scanner.nextToken(); // consume ','
+                    } else if (try scanner.peek() == .ObjectEnd) {
+                        _ = try scanner.nextToken(); // consume '}'
+                        break;
+                    } else {
+                        return Error.InvalidMetadata;
+                    }
                 }
             }
         } else {
@@ -2569,6 +2574,33 @@ test "serialize rejects invalid UTF-8 tensor names" {
     const tensors = [_]Tensor{.{ .name = "a\xffb", .dtype = .u8, .shape = &shape, .data = &data }};
     try std.testing.expectError(Error.InvalidTensorName, serializeTensors(&tensors, a));
     try std.testing.expectError(Error.InvalidTensorName, serializeTensorsWithMetadata(&tensors, null, a));
+}
+
+test "__metadata__ null is treated as absent" {
+    const a = std.testing.allocator;
+    // Official's Option<UniqueMap> deserializes null as None (Appendix A 03).
+    var buf: [92]u8 align(8) = undefined;
+    _ = try std.fmt.hexToBytes(&buf, "50000000000000007b225f5f6d657461646174615f5f223a6e756c6c2c2274223a7b226474797065223a22463332222c227368617065223a5b315d2c22646174615f6f666673657473223a5b302c345d7d7d20202020202031323334");
+    var f = try SafeTensorsFile.deserialize(&buf, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 0), f.metadata.count());
+    try std.testing.expectEqual(@as(usize, 4), (try f.get("t")).data.len);
+}
+
+test "duplicate __metadata__ sections rejected even when null" {
+    const a = std.testing.allocator;
+    const header = "{\"__metadata__\":null,\"__metadata__\":null,\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+    const buf = try testBuffer(a, header, 1);
+    defer a.free(buf);
+    try std.testing.expectError(Error.InvalidMetadata, SafeTensorsFile.deserialize(buf, a));
+}
+
+test "non-object __metadata__ value reports InvalidMetadata" {
+    const a = std.testing.allocator;
+    const header = "{\"__metadata__\":5,\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+    const buf = try testBuffer(a, header, 1);
+    defer a.free(buf);
+    try std.testing.expectError(Error.InvalidMetadata, SafeTensorsFile.deserialize(buf, a));
 }
 
 test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
