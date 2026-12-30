@@ -300,7 +300,9 @@ pub fn serializeTensorsWithMetadata(
         if (!std.unicode.utf8ValidateSlice(tensor.name)) return Error.InvalidTensorName;
         const expected = try expectedByteLen(tensor.dtype, tensor.shape);
         if (tensor.data.len != expected) return Error.TensorInvalidInfo;
-        total_data_len += tensor.data.len;
+        // The per-tensor fold is checked, but the running sum must be too:
+        // on 32-bit targets a few ~2 GiB slices wrap usize to a small value.
+        total_data_len = std.math.add(usize, total_data_len, tensor.data.len) catch return Error.TensorShapeOverflow;
     }
 
     // Reject duplicate input names (official UniqueMap semantics) and build the
@@ -366,8 +368,11 @@ pub fn serializeTensorsWithMetadata(
     const padded_len = (json_len + 7) & ~(@as(usize, 7)); // nearest multiple of 8
     if (padded_len > MAX_HEADER_SIZE) return Error.HeaderOverflow;
 
-    // Single output allocation: 8 (header size) + padded header + all tensor data.
-    const out_buffer = try allocator.alignedAlloc(u8, .@"8", 8 + padded_len + total_data_len);
+    // Single output allocation: 8 (header size) + padded header + all tensor
+    // data. Checked: even a valid total_data_len can wrap when the header is
+    // added (e.g. a single slice of length near maxInt(usize)).
+    const file_len = std.math.add(usize, 8 + padded_len, total_data_len) catch return Error.TensorShapeOverflow;
+    const out_buffer = try allocator.alignedAlloc(u8, .@"8", file_len);
     errdefer allocator.free(out_buffer);
 
     // The spec mandates a little-endian u64 header size, independent of host
@@ -2694,6 +2699,40 @@ test "serialize accepts unaligned data slices" {
     var f = try SafeTensorsFile.deserialize(bytes, a);
     defer f.deinit();
     try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3 }, (try f.get("w")).data);
+}
+
+/// Test-only: a slice with a huge runtime length whose pointer is never
+/// dereferenced (validation must reject before any copy). The runtime `len`
+/// keeps the result a fat `[]const u8`, avoiding a giant comptime array type
+/// that breaks LLVM debug info.
+fn oversizedSlice(len: usize) []const u8 {
+    return @as([*]const u8, @ptrFromInt(1))[0..len];
+}
+
+test "serialize rejects total data length overflow" {
+    const a = std.testing.allocator;
+    // Two slices whose lengths sum past usize: the per-tensor fold is checked
+    // but the running total must be too (on 32-bit targets two ~2 GiB slices
+    // wrap). The fake pointers are never dereferenced: validation must fail
+    // before any copy.
+    const half = std.math.maxInt(usize) / 2 + 1;
+    const fake = oversizedSlice(half);
+    const shape = [_]usize{half};
+    const tensors = [_]Tensor{
+        .{ .name = "a", .dtype = .u8, .shape = &shape, .data = fake },
+        .{ .name = "b", .dtype = .u8, .shape = &shape, .data = fake },
+    };
+    try std.testing.expectError(Error.TensorShapeOverflow, serializeTensors(&tensors, a));
+}
+
+test "serialize rejects file size overflow near maxInt" {
+    const a = std.testing.allocator;
+    // total_data_len itself fits usize, but 8 + padded header + total wraps.
+    const len = std.math.maxInt(usize) - 100;
+    const fake = oversizedSlice(len);
+    const shape = [_]usize{len};
+    const tensors = [_]Tensor{.{ .name = "a", .dtype = .u8, .shape = &shape, .data = fake }};
+    try std.testing.expectError(Error.TensorShapeOverflow, serializeTensors(&tensors, a));
 }
 
 test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
