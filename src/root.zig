@@ -310,6 +310,9 @@ pub fn serializeTensorsWithMetadata(
     // and dtype, and the shape product must not overflow.
     var total_data_len: usize = 0;
     for (tensors) |tensor| {
+        // Like metadata strings, names must be valid UTF-8 so we never emit a
+        // header the official reader (or our own) rejects.
+        if (!std.unicode.utf8ValidateSlice(tensor.name)) return Error.InvalidTensorName;
         const expected = try expectedByteLen(tensor.dtype, tensor.shape);
         if (tensor.data.len != expected) return Error.TensorInvalidInfo;
         total_data_len += tensor.data.len;
@@ -2550,6 +2553,17 @@ test "empty tensor may follow non-empty tensor with the same start" {
     defer f.deinit();
     try std.testing.expectEqual(@as(usize, 0), (try f.get("z")).data.len);
     try std.testing.expectEqual(@as(usize, 4), (try f.get("a")).data.len);
+}
+
+test "serialize rejects invalid UTF-8 tensor names" {
+    const a = std.testing.allocator;
+    // Rust's String names are always valid UTF-8; emitting 0xFF would produce
+    // a header both our reader and the official reader reject.
+    const shape = [_]usize{1};
+    const data: [1]u8 align(8) = .{7};
+    const tensors = [_]Tensor{.{ .name = "a\xffb", .dtype = .u8, .shape = &shape, .data = &data }};
+    try std.testing.expectError(Error.InvalidTensorName, serializeTensors(&tensors, a));
+    try std.testing.expectError(Error.InvalidTensorName, serializeTensorsWithMetadata(&tensors, null, a));
 }
 
 test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
