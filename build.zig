@@ -8,11 +8,12 @@ pub fn build(b: *std.Build) !void {
     build_options.step.name = "safetensors-zg build options";
     const build_options_module = build_options.createModule();
 
-    // Whether to enable metadata sorting logic from the official implementation.
+    // Whether to enable official-style tensor ordering on serialize
+    // (dtype discriminant descending, then name ascending).
     build_options.addOption(
         bool,
         "enable_sort",
-        b.option(bool, "enable_sort", "Whether to enable metadata sorting logic from the official implementation") orelse true,
+        b.option(bool, "enable_sort", "Whether to enable official-style tensor ordering (dtype descending, then name) on serialize") orelse true,
     );
 
     const safetensors_zg = b.addModule("safetensors_zg", .{

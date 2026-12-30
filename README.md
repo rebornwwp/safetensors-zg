@@ -1,6 +1,6 @@
 # Safetensors implementation for [Zigrad](https://github.com/Marco-Christiani/zigrad)
 
-A Zig implementation of the [safetensors](https://huggingface.co/docs/safetensors/index) format, compatible with the official Rust/Python implementation (bidirectional interop verified against `safetensors` 0.8.0).
+A Zig implementation of the [safetensors](https://huggingface.co/docs/safetensors/index) format, compatible with the official Rust/Python implementation. Validation strictness deliberately tracks the official development branch (`8265111`), so some malformed edge cases that 0.8.0 tolerates are rejected here; bidirectional interop with `safetensors` 0.8.0 is verified for well-formed files (see [docs/rust-feature-parity.md](./docs/rust-feature-parity.md)).
 
 Requires **Zig ≥ 0.17.0** (tested with 0.17.1).
 
@@ -41,16 +41,16 @@ Build and test:
 
 ```sh
 zig build test
-zig build -Denable_sort=false test   # disable official-style metadata sorting
+zig build -Denable_sort=false test   # disable official-style tensor ordering (dtype descending, then name)
 zig build -Doptimize=ReleaseFast && ./zig-out/bin/benchmark_stz
 ```
 
 ### Ownership and alignment
 
-- `serializeTensors(tensors: []const Tensor, allocator)` returns a single `[]align(8) u8` allocation owned by the caller; free it with `allocator.free(bytes)` (using the same alignment type). The input `Tensor` slice (e.g. `&tensors`, `list.items`) is only read and copied, never freed. To write a `__metadata__` string-to-string map, use `serializeTensorsWithMetadata(tensors, metadata, allocator)` (`metadata` is `?Metadata`, `null` behaves exactly like `serializeTensors`); keys are written in lexicographical order, matching the official `BTreeMap` ordering. Duplicate input tensor names are rejected with `Error.DuplicateTensorName`, and the reserved tensor name `"__metadata__"` with `Error.InvalidTensorName`.
+- `serializeTensors(tensors: []const Tensor, allocator)` returns a single `[]align(8) u8` allocation owned by the caller; free it with `allocator.free(bytes)` (using the same alignment type). The input `Tensor` slice (e.g. `&tensors`, `list.items`) is only read and copied, never freed. To write a `__metadata__` string-to-string map, use `serializeTensorsWithMetadata(tensors, metadata, allocator)` (`metadata` is `?Metadata`, `null` behaves exactly like `serializeTensors`); keys are written in lexicographical order, matching the official `BTreeMap` ordering. Duplicate input tensor names are rejected with `Error.DuplicateTensorName`, and the reserved tensor name `"__metadata__"` with `Error.InvalidTensorName`; empty names (`""`) and non-UTF-8 names are handled like the official implementation (allowed / rejected respectively). Tensors are written in official order: dtype discriminant descending, then name ascending (disable with `-Denable_sort=false`).
 - `Tensor.data` is `[]const u8` (any alignment — the serializer only copies the bytes); `shape` is borrowed by the `Tensor` during serialization only.
 - `SafeTensorsFile.deserialize(data, allocator)` is **zero-copy**: `file.raw_data` and every `TensorView.data` borrow the caller's `data` buffer, which must outlive the `SafeTensorsFile`. Escape-free tensor names **and `__metadata__` keys/values** also borrow `data` directly (escaped strings are decoded into the arena); callers cannot tell the two apart, so treat **all** names and metadata strings as borrowed — like `TensorView.data`, they are invalid once `data` is freed. `file.deinit()` frees only the parsed metadata allocated from `allocator`, **not** `data`. The buffer itself need not be 8-byte aligned (each tensor's data address is checked against its `dtype.size()` on `get()`).
-- `get(name)` returns `Error.TensorNotFound` if no such tensor exists; duplicate tensor names are rejected at deserialize time. The `__metadata__` map is exposed as `file.metadata` (`Metadata`, a `StringArrayHashMapUnmanaged([]const u8)`) and via `file.getMetadata(key) -> ?[]const u8`; it is never exposed as a tensor. The header is validated as strict JSON: valid UTF-8, no raw control characters, no duplicate known fields, no trailing commas or leading zeros, and unknown property values must be valid JSON (iteratively, so arbitrarily deep nesting cannot overflow the stack).
+- `get(name)` returns `Error.TensorNotFound` if no such tensor exists; duplicate tensor names are rejected at deserialize time. The `__metadata__` map is exposed as `file.metadata` (`Metadata`, a `StringArrayHashMapUnmanaged([]const u8)`) and via `file.getMetadata(key) -> ?[]const u8`; it is never exposed as a tensor (`"__metadata__": null` is accepted as "no metadata", matching the official `Option`). The header is validated as strict JSON: valid UTF-8, no raw control characters, no duplicate known fields, no trailing commas or leading zeros, and unknown property values must be valid JSON (iteratively, so arbitrarily deep nesting cannot overflow the stack).
 
 ### Supported dtypes
 

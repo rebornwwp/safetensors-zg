@@ -1,6 +1,6 @@
-default: build
+default: test
 
-build:
+test:
   zig build test
 
 bench enable_sort:
