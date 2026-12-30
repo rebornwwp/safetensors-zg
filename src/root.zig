@@ -151,20 +151,11 @@ fn stringLess(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-fn tensorLess(a: Tensor, b: Tensor) bool {
-    if (a.dtype.size() != b.dtype.size()) return a.dtype.size() > b.dtype.size();
-    return std.mem.lessThan(u8, a.name, b.name);
-}
-
 fn tensorInfoLess(_: void, a: TensorInfo, b: TensorInfo) bool {
     // Official sorts by the (start, end) tuple: an empty span [s,s] sorts
     // before a non-empty span starting at the same s.
     if (a.data_offset.start != b.data_offset.start) return a.data_offset.start < b.data_offset.start;
     return a.data_offset.end < b.data_offset.end;
-}
-
-fn tensorIndexLess(items: []const Tensor, a: usize, b: usize) bool {
-    return tensorLess(items[a], items[b]);
 }
 
 fn tensorIndexNameLess(items: []const Tensor, a: usize, b: usize) bool {
@@ -312,7 +303,7 @@ pub fn serializeTensorsWithMetadata(
     }
 
     // Reject duplicate input names (official UniqueMap semantics) and build the
-    // official output order (dtype size descending, then name ascending).
+    // official output order (dtype discriminant descending, then name ascending).
     // Sorting indices by name makes duplicates adjacent regardless of dtype or
     // input order; a stable O(n) counting partition of that name order by dtype
     // size then yields the official order without a second comparison sort.
@@ -337,27 +328,29 @@ pub fn serializeTensorsWithMetadata(
         }
         if (!build_options.enable_sort) break :blk null;
 
-        // Stable counting partition by dtype size (descending). All supported
-        // byte sizes are powers of two in {1,2,4,8}, so bucket = @ctz(size).
-        // Iterating name_order keeps names ascending within each size group.
+        // Stable counting partition by dtype discriminant (descending) — the
+        // official `prepare` sort key. Our enum declaration order mirrors the
+        // official one for the 15 supported dtypes, so @intFromEnum is the
+        // bucket. Iterating name_order keeps names ascending within a dtype.
         const final_order = if (tensors.len <= stack_final_order.len)
             stack_final_order[0..tensors.len]
         else blk2: {
             heap_final_order = try allocator.alloc(usize, tensors.len);
             break :blk2 heap_final_order.?;
         };
-        var counts = [4]usize{ 0, 0, 0, 0 };
-        for (name_order) |idx| counts[@as(usize, @ctz(tensors[idx].dtype.size()))] += 1;
-        var offsets: [4]usize = undefined;
+        const n_dtypes = std.meta.tags(Dtype).len;
+        var counts: [n_dtypes]usize = @splat(0);
+        for (name_order) |idx| counts[@intFromEnum(tensors[idx].dtype)] += 1;
+        var offsets: [n_dtypes]usize = undefined;
         var acc: usize = 0;
-        var b: usize = 4;
+        var b: usize = n_dtypes;
         while (b > 0) {
             b -= 1;
             offsets[b] = acc;
             acc += counts[b];
         }
         for (name_order) |idx| {
-            const bucket = @as(usize, @ctz(tensors[idx].dtype.size()));
+            const bucket = @intFromEnum(tensors[idx].dtype);
             final_order[offsets[bucket]] = idx;
             offsets[bucket] += 1;
         }
@@ -2278,7 +2271,7 @@ test "all supported dtypes roundtrip" {
 
     // Serialize one 8-byte tensor of every dtype and read them all back by name.
     // 8-byte spans keep every offset aligned to its dtype size (the serializer
-    // sorts by descending alignment but does not pad between tensors).
+    // sorts by descending dtype discriminant but does not pad between tensors).
     var data: [8]u8 align(8) = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
     var backing: [all.len]Tensor = undefined;
     var shapes: [all.len][1]usize = undefined;
@@ -2676,6 +2669,28 @@ test "large dim count roundtrips" {
     const v = try f.get("w");
     try std.testing.expectEqual(@as(usize, 1000), v.info.shape.len);
     try std.testing.expectEqualSlices(u8, &data, v.data);
+}
+
+test "same-size dtypes order by official discriminant, not name" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{1};
+    const data: [8]u8 align(8) = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const tensors = [_]Tensor{
+        .{ .name = "a", .dtype = .f64, .shape = &shape, .data = &data },
+        .{ .name = "z", .dtype = .i64, .shape = &shape, .data = &data },
+    };
+    const bytes = try serializeTensors(&tensors, a);
+    defer a.free(bytes);
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    if (build_options.enable_sort) {
+        // Official sorts by dtype discriminant descending (I64 > F64), then
+        // name ascending — not by size then name.
+        try std.testing.expectEqualStrings("z", f.tensors[0].name);
+        try std.testing.expectEqualStrings("a", f.tensors[1].name);
+    } else {
+        try std.testing.expectEqualStrings("a", f.tensors[0].name);
+    }
 }
 
 test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
