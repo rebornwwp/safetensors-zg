@@ -19,6 +19,15 @@
 > - 零维张量也约束非零维乘积（`n` 初值为 `dtype.size()`），对齐官方 `bitsize().checked_mul` 折叠。
 > - 序列化拒绝重复输入名（`DuplicateTensorName`）与保留名 `"__metadata__"`（`InvalidTensorName`）。
 > - 三处对象循环不再在循环顶部 `peek()`（分隔符只在每轮末尾检查一次），反序列化因此更快。
+>
+> **第二轮 review 修复后的进一步变更（`a081c03`..`8800254`，详见 [rust-feature-parity.md](./rust-feature-parity.md) 落地表）**：
+> - **deserialize 不再读侧补齐 N**：数据段起点恰为 `8 + N`（N 取文件前缀原始值），`header_size` 存原始 N。下文基线讲解里的 `padded_header_size = (63+7)&~7 = 64`（§1）与 `.header_size = 64`（§3）是历史行为；官方序列化器写入的 N 本就是补齐后长度，故对官方文件两种描述结果一致。
+> - **序列化排序改为 dtype discriminant 降序**（15 桶计数分区），同尺寸 dtype（I64 vs F64 等）与官方 `prepare` 完全一致；§0 格式要点里「按 dtype 大小降序」为旧描述。
+> - **shape 输出改为紧凑 `,`**（无空格），与官方 serde_json 一致，官方文件 load→resave 字节完全相同。
+> - 头部解析入口为 `parseHeaderWithMetadata`（返回 tensors + metadata）；`parseHeader` / `parse_header` 别名已移除。
+> - 空张量名 `""` 序列化放行；`__metadata__: null` 视为无 metadata；非 UTF-8 张量名序列化拒绝。
+> - `Tensor.data` 放宽为 `[]const u8`（任意对齐）；`get()` 对空张量（0 字节）跳过对齐检查。
+> - header 尺寸数学修正为 32 位目标安全；序列化总数据长度与文件总长改用检查加法（溢出报 `TensorShapeOverflow`）。
 
 ## 0. 文件格式
 
@@ -44,7 +53,7 @@ JSON 头内容（63 字节，补 1 个空格到 64，保证数据段从 8 字节
 - JSON 头：每个张量一个条目，含 `dtype`、`shape`、`data_offsets`；可选 `__metadata__` 键存放任意字符串字典。
 - 头部用空格补齐到 8 的倍数，使数据段起点 8 字节对齐。
 - `data_offsets` 是**相对数据段起点**的 `[start, end)`，不是文件绝对偏移。
-- 张量数据紧密排布，序列化时按 dtype 大小降序 + 名字排序（`enable_sort`），张量之间不填充。
+- 张量数据紧密排布，序列化时按 dtype 大小降序 + 名字排序（`enable_sort`），张量之间不填充。（**当前 HEAD 为 dtype discriminant 降序**，见顶部差异块）
 
 ## 1. 入口校验 —— `SafeTensorsFile.deserialize`（`src/root.zig:280`）
 
@@ -56,11 +65,11 @@ header_size <= MAX_HEADER_SIZE(1e8) ?    否 → HeaderOverflow
 padded_header_size = (63 + 7) & ~7 = 64
 ```
 
-然后把 `data[8 .. 8+header_size]`（**只有 JSON 原文，不含补齐空格**）交给 `parseHeader`。
+然后把 `data[8 .. 8+header_size]`（**只有 JSON 原文，不含补齐空格**）交给头部解析（基线为 `parseHeader`，当前 HEAD 为 `parseHeaderWithMetadata`，且不再计算 `padded_header_size`）。
 
 解析完成后还有一道**数据段校验**（对照官方实现）：每个张量 span 必须等于 `∏shape × dtype.size()`（零维 → 0，乘积溢出报错）；按 offset 排序后必须连续无重叠；所有张量必须恰好覆盖整个数据段。任一不满足即返回错误（`TensorInvalidInfo` / `NonSequentialOffsets` / `IncompleteBuffer` 等）。
 
-## 2. 解析 JSON 头 —— `parseHeader`（`src/root.zig:305`）
+## 2. 解析 JSON 头 —— `parseHeader`（基线入口；当前 HEAD 为 `parseHeaderWithMetadata`）
 
 手写 `JsonScanner`（`src/root.zig:473`）单遍扫描，不建 DOM、不依赖第三方 JSON 库。示例的 token 流：
 
@@ -103,7 +112,7 @@ padded_header_size = (63 + 7) & ~7 = 64
 ```zig
 SafeTensorsFile{
     .allocator = allocator,
-    .header_size = 64,          // 补齐后的头长度
+    .header_size = 64,          // 基线：补齐后的头长度；当前 HEAD 存原始 N（见顶部差异块）
     .tensors = [TensorInfo{ weights, f32, [2,2], {0,16} }],
     .raw_data = data,           // 整个 88 字节 buffer，借用不拷贝
 }

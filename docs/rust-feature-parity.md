@@ -39,7 +39,16 @@
 > | M2 | `7ed0e74` | header 尺寸 u64↔usize 边界修正，32 位目标（`x86-linux`）可编译 |
 > | M5 | `e90f3cf` | 序列化排序改为官方 dtype discriminant 降序（15 桶计数分区，仍 O(n) 单分配）；同尺寸 dtype（如 I64 vs F64）字节布局与官方完全一致 |
 > | M8+M9 | `2c18109` | `Tensor.data` 放宽为 `[]const u8`（序列化器只拷贝字节）；移除指向私有契约的 `parse_header` 公开别名 |
-> | M4+M6+M7 | 本轮收尾提交 | `enable_sort` 措辞更正为张量排序；README 互操作声明限定（严格性对标 dev `8265111`，0.8.0 良构文件互通）；justfile `build` 配方更名 `test` |
+> | M4+M6+M7 | `10f54ab` | `enable_sort` 措辞更正为张量排序；README 互操作声明限定（严格性对标 dev `8265111`，0.8.0 良构文件互通）；justfile `build` 配方更名 `test` |
+>
+> **最终复查（fresh-context reviewer）追加修复**：复查确认上述 15 项全部正确、回归测试在 `main` 上确实失败（RED 复核 10/10），另发现并修复 3 处代码边角 + 3 处文档：
+>
+> | 项 | commit | 内容 |
+> |---|---|---|
+> | 总长溢出 | `451b21f` | 序列化总数据长度累加与文件总长（`8 + padded + total`）改用检查加法，溢出报 `TensorShapeOverflow`（32 位下数个 ~2 GiB 切片可回绕） |
+> | 紧凑 shape | `c18fa92` | shape 维间分隔符 `", "` → `","`，与官方 serde_json 一致；官方多维文件 load→resave 现**字节完全相同**（M5 的「字节布局一致」此前对多维 shape 因空格不成立，至此补齐） |
+> | 空张量对齐 | `8800254` | `get()` 对 0 字节张量跳过对齐检查（官方返回空切片不查对齐；未补齐 N 文件可把空 F32 张量放在非对齐地址） |
+> | 文档 | 本轮收尾 | `parsing-flow.md` 补本轮差异块（raw-N / discriminant / 紧凑 shape / `parseHeaderWithMetadata`）；§3.5 删除已过时的 `ParseIntError` 泄漏声明（`e6b46fa` 早已归一化）；§2.4 `Tensor.data` 对齐描述更新 |
 
 ---
 
@@ -171,7 +180,7 @@
 
 3. **`View` trait 与 `Cow`（`tensor.rs:214-225`）**
    - Rust 只要类型实现 `View`（`dtype()`, `shape()`, `data() -> Cow<[u8]>`, `data_len()`）即可序列化：CPU 张量 `data()` 返回 `Cow::Borrowed` 零拷贝；GPU 张量可在 `data()` 内做 D2H 拷贝返回 `Cow::Owned`，而 `data_len()` 不触发拷贝就能返回字节数。
-   - Zig 用固定结构体 `Tensor`（`src/root.zig:129-134`），要求调用方事先把数据放在 CPU 且满足 `[]align(8) const u8` 的切片；没有 trait 回调机制。
+   - Zig 用固定结构体 `Tensor`，要求调用方事先把数据放在 CPU 且为连续 `[]const u8` 切片（任意对齐，`2c18109` 起放宽；序列化器只拷贝字节）；没有 trait 回调机制。
 
 4. **`no_std`**
    - Rust crate 通过 `#[cfg_attr(not(feature = "std"), no_std)]` 与内部 `mod lib` 抽象（`lib.rs:18-39`）支持关闭 `std` 仅保留 `alloc`（此时不可用 `serialize_to_file` / `IoError`）。
@@ -258,8 +267,8 @@
 ### 3.5 错误模型差异（报错分类方式）
 
 - **官方 Rust**：统一错误枚举 `SafeTensorError`（`tensor.rs:18-52`），区分 `InvalidHeader(Utf8Error)`（UTF-8 错误）、`InvalidHeaderDeserialization(serde_json::Error)`（JSON/字段/查重错误）、`HeaderTooLarge`、`HeaderTooSmall`、`InvalidHeaderLength`、`TensorNotFound(String)`（携带张量名）、`InvalidOffset(String)`（携带张量名）、`TensorInvalidInfo`、`MetadataIncompleteBuffer`、`ValidationOverflow`、`MisalignedSlice`、`InvalidTensorView`、I/O `IoError` 等，且实现了 `Display`/`std::error::Error` 便于格式化链式错误原因。
-- **Zig**：自定义 `pub const Error` 现共 14 个 tag（第二轮 `bdcc87a` 清理了 8 个从未使用的 tag），粒度偏向程序判断（如区分 `DuplicateTensorName`、`NonSequentialOffsets`、`UnalignedTensor` 等，比 Rust 的 `InvalidOffset(String)`/`MetadataIncompleteBuffer` 更细）；但由于 `parseJsonUint` 直接 `return std.fmt.parseInt(usize, s, 10)`（`519`），未捕获映射为 `Error.InvalidHeader`，因此 `deserialize` 的推断错误集还包含 `std.fmt.ParseIntError`（如 `"data_offsets":[0.0,4.0]` 实测 Zig 返回的是 `error.InvalidCharacter` 而非 `InvalidHeader`）以及 `OutOfMemory`。
-  - 这**不影响「拒绝/接受」判定**（该类输入两边都拒绝），但调用方若写 `catch |err| switch (err) { error.InvalidHeader => ..., ... }` 需要覆盖 `InvalidCharacter` / `Overflow`，或先捕获再归一化。
+- **Zig**：自定义 `pub const Error` 现共 14 个 tag（第二轮 `bdcc87a` 清理了 8 个从未使用的 tag），粒度偏向程序判断（如区分 `DuplicateTensorName`、`NonSequentialOffsets`、`UnalignedTensor` 等，比 Rust 的 `InvalidOffset(String)`/`MetadataIncompleteBuffer` 更细）。`parseJsonUint` 自 `e6b46fa` 起把所有解析错误 `catch return Error.InvalidHeader` 归一化（如 `"data_offsets":[0.0,4.0]` 现返回 `InvalidHeader`），`deserialize` 的推断错误集不再泄漏 `std.fmt.ParseIntError`；仍可能返回 `OutOfMemory`。
+  - 调用方写 `catch |err| switch (err) { error.InvalidHeader => ..., ... }` 即可覆盖全部解析错误，无需再单独处理 `InvalidCharacter` / `Overflow`。
 
 ---
 
