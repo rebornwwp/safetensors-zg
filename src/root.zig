@@ -6,24 +6,16 @@ pub const Error = error{
     InvalidHeader,
     InvalidMetadata,
     DuplicateTensorName,
-    InvalidHeaderSize,
-    InvalidHeaderLength,
-    InvalidHeaderStart,
-    InvalidHeaderEnd,
-    InvalidDtype,
-    InvalidTensorShape,
     InvalidTensorName,
     InvalidOffset,
     NonSequentialOffsets,
     TensorNotFound,
     UnalignedTensor,
-    AlignmentMismatch,
     IncompleteBuffer,
     BufferTooSmall,
     TensorShapeOverflow,
     TensorInvalidInfo,
     HeaderOverflow,
-    MetadataOverflow,
     UnsupportedDtype,
 };
 
@@ -382,6 +374,7 @@ pub fn serializeTensorsWithMetadata(
 
     // Single output allocation: 8 (header size) + padded header + all tensor data.
     const out_buffer = try allocator.alignedAlloc(u8, .@"8", 8 + padded_len + total_data_len);
+    errdefer allocator.free(out_buffer);
 
     // The spec mandates a little-endian u64 header size, independent of host
     // endianness. Like the official serializer, N covers the space padding so
