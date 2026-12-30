@@ -573,8 +573,8 @@ pub const SafeTensorsFile = struct {
         const header_end = 8 + header_size;
         if (header_end > data.len) return Error.BufferTooSmall;
 
-        // Calculate padded header size (data starts at 8-byte aligned boundary)
-        const padded_header_size = (header_size + 7) & ~(@as(usize, 7));
+        // Data begins at exactly 8 + N: the spec's space padding is MAY, and
+        // the official reader locates data at 8 + N without re-padding N.
 
         // A single arena owns all parsed metadata, so both successful and
         // error paths release everything with one deinit.
@@ -599,7 +599,7 @@ pub const SafeTensorsFile = struct {
         // tensors (sorted by offset) must be contiguous, each span must match
         // prod(shape) * dtype.size(), and together they must cover the data
         // section exactly.
-        const data_section_len = data.len -| (8 + padded_header_size);
+        const data_section_len = data.len - header_end;
         var expected_start: usize = 0;
         for (parsed.tensors) |t| {
             // Start from dtype.size() and bound all non-zero dims even when a
@@ -625,7 +625,7 @@ pub const SafeTensorsFile = struct {
 
         return Self{
             .arena = arena,
-            .header_size = padded_header_size,
+            .header_size = header_size,
             .tensors = parsed.tensors,
             .index = index,
             .metadata = parsed.metadata,
@@ -1316,11 +1316,12 @@ fn validateSkippedString(raw: []const u8) !void {
     }
 }
 
-/// Test helper: build a spec-shaped file buffer (LE size prefix + padded JSON header + zeroed data).
+/// Test helper: build an official-style file buffer (LE size prefix holding the
+/// padded header length + padded JSON header + zeroed data at exactly 8 + N).
 fn testBuffer(allocator: std.mem.Allocator, header: []const u8, data_len: usize) ![]align(8) u8 {
     const padded = (header.len + 7) & ~(@as(usize, 7));
     const buf = try allocator.alignedAlloc(u8, .@"8", 8 + padded + data_len);
-    std.mem.writeInt(u64, buf[0..8], header.len, .little);
+    std.mem.writeInt(u64, buf[0..8], padded, .little);
     @memcpy(buf[8 .. 8 + header.len], header);
     if (padded > header.len) @memset(buf[8 + header.len .. 8 + padded], ' ');
     @memset(buf[8 + padded ..], 0);
@@ -1754,7 +1755,7 @@ test "deserialize accepts unaligned buffer for u8 tensors" {
     const backing = try allocator.alloc(u8, file_size + 1);
     defer allocator.free(backing);
     const buf = backing[1..]; // deliberately misaligned start
-    std.mem.writeInt(u64, buf[0..8], header.len, .little);
+    std.mem.writeInt(u64, buf[0..8], padded, .little);
     @memcpy(buf[8 .. 8 + header.len], header);
     @memset(buf[8 + header.len .. 8 + padded], ' ');
     @memcpy(buf[8 + padded ..], &[_]u8{ 1, 2, 3 });
@@ -2156,8 +2157,8 @@ test "deserialize" {
     var aligned_buffer = try allocator.alignedAlloc(u8, .@"8", total_size);
     defer allocator.free(aligned_buffer);
 
-    // Write header size
-    std.mem.writePackedInt(u64, aligned_buffer[0..8], 0, header_size, .little);
+    // Write header size (padded length, like the official serializer)
+    std.mem.writePackedInt(u64, aligned_buffer[0..8], 0, padded_header_size, .little);
 
     // Write header and pad to 8-byte boundary
     @memcpy(aligned_buffer[8 .. 8 + header_size], header);
@@ -2457,6 +2458,57 @@ test "serializeTensors rejects reserved __metadata__ tensor name" {
     const data: [1]u8 align(8) = .{7};
     const tensors = [_]Tensor{.{ .name = "__metadata__", .dtype = .u8, .shape = &shape, .data = &data }};
     try std.testing.expectError(Error.InvalidTensorName, serializeTensors(&tensors, a));
+}
+
+test "deserialize accepts unpadded N (Appendix A 01)" {
+    const a = std.testing.allocator;
+    // Official-style file: N=54 (not a multiple of 8), data at exactly 8+N.
+    // The spec says padding is MAY; the official reader does not re-pad N.
+    var backing: [68]u8 align(8) = undefined;
+    const buf = backing[2..68]; // shift so the F32 data address is 4-aligned
+    _ = try std.fmt.hexToBytes(buf, "36000000000000007b2274223a7b226474797065223a22463332222c227368617065223a5b315d2c22646174615f6f666673657473223a5b302c345d7d7d0000803f");
+    var f = try SafeTensorsFile.deserialize(buf, a);
+    defer f.deinit();
+    const v = try f.get("t");
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x00, 0x80, 0x3f }, v.data);
+}
+
+test "deserialize rejects data placed at padded position when N is unpadded (Appendix A 02)" {
+    const a = std.testing.allocator;
+    // N=54 but two pad spaces sit between header and data: the official reader
+    // rejects (the 4 trailing bytes are not covered by any tensor).
+    var buf: [68]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&buf, "36000000000000007b2274223a7b226474797065223a22463332222c227368617065223a5b315d2c22646174615f6f666673657473223a5b302c345d7d7d20200000803f");
+    try std.testing.expectError(Error.IncompleteBuffer, SafeTensorsFile.deserialize(&buf, a));
+}
+
+test "deserialize rejects coverage mismatch for unpadded N (probe P4)" {
+    const a = std.testing.allocator;
+    const json = "{\"t\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[0,3]}}";
+    // N=57 (not a multiple of 8) with 10 data bytes at 8+N, but the tensor
+    // span covers only 3: exact-coverage validation must reject, not misread.
+    const n = 57;
+    var buf: [8 + n + 10]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], n, .little);
+    @memcpy(buf[8 .. 8 + json.len], json);
+    @memset(buf[8 + json.len .. 8 + n], ' ');
+    for (buf[8 + n ..], 0..) |*b, i| b.* = @intCast(i);
+    try std.testing.expectError(Error.IncompleteBuffer, SafeTensorsFile.deserialize(&buf, a));
+}
+
+test "unpadded N with empty data section is consistent end-to-end (probe P8)" {
+    const a = std.testing.allocator;
+    const json = "{\"t\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}}";
+    // N=57, buffer ends at 8+N (empty data section). deserialize and get must
+    // agree: both succeed, not deserialize-ok-then-get-fails.
+    const n = 57;
+    var buf: [8 + n]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], n, .little);
+    @memcpy(buf[8 .. 8 + json.len], json);
+    @memset(buf[8 + json.len ..], ' ');
+    var f = try SafeTensorsFile.deserialize(&buf, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 0), (try f.get("t")).data.len);
 }
 
 test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
