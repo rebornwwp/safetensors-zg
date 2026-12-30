@@ -233,8 +233,9 @@ fn writeHeader(
 
         const end_offset = offset + tensor.data.len;
 
-        // "__metadata__" is a reserved key in the format.
-        if (tensor.name.len == 0 or std.mem.eql(u8, tensor.name, "__metadata__")) return Error.InvalidTensorName;
+        // "__metadata__" is a reserved key in the format. Empty names are
+        // legal (official permits them on both read and write).
+        if (std.mem.eql(u8, tensor.name, "__metadata__")) return Error.InvalidTensorName;
         try writeEscapedString(writer, tensor.name);
         try writer.writeAll(":{");
 
@@ -2133,13 +2134,17 @@ test "zero-sized tensor and unordered header accepted" {
     _ = try uf.get("b");
 }
 
-test "serialize rejects empty tensor name" {
+test "empty tensor name roundtrips like official" {
     const a = std.testing.allocator;
+    // Official permits "" on both read and write; load-then-resave must work.
     const shape = [_]usize{3};
     const data: [3]u8 align(8) = .{ 1, 2, 3 };
-    var backing = [_]Tensor{.{ .name = "", .dtype = .u8, .shape = &shape, .data = &data }};
-    const tensors = std.ArrayList(Tensor).fromOwnedSlice(&backing);
-    try std.testing.expectError(Error.InvalidTensorName, serializeTensors(tensors.items, a));
+    const tensors = [_]Tensor{.{ .name = "", .dtype = .u8, .shape = &shape, .data = &data }};
+    const bytes = try serializeTensors(&tensors, a);
+    defer a.free(bytes);
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    try std.testing.expectEqualSlices(u8, &data, (try f.get("")).data);
 }
 
 test "deserialize" {
