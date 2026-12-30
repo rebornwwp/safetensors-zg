@@ -165,7 +165,10 @@ fn tensorLess(a: Tensor, b: Tensor) bool {
 }
 
 fn tensorInfoLess(_: void, a: TensorInfo, b: TensorInfo) bool {
-    return a.data_offset.start < b.data_offset.start;
+    // Official sorts by the (start, end) tuple: an empty span [s,s] sorts
+    // before a non-empty span starting at the same s.
+    if (a.data_offset.start != b.data_offset.start) return a.data_offset.start < b.data_offset.start;
+    return a.data_offset.end < b.data_offset.end;
 }
 
 fn tensorIndexLess(items: []const Tensor, a: usize, b: usize) bool {
@@ -2534,6 +2537,19 @@ test "zero-dim tensor roundtrips" {
     var f = try SafeTensorsFile.deserialize(bytes, a);
     defer f.deinit();
     try std.testing.expectEqual(@as(usize, 0), (try f.get("w")).data.len);
+}
+
+test "empty tensor may follow non-empty tensor with the same start" {
+    const a = std.testing.allocator;
+    // Official sorts by the (start, end) tuple, so the empty span [0,0] sorts
+    // before [0,4] even when listed after it in the header.
+    const header = "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]},\"z\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}}";
+    const buf = try testBuffer(a, header, 4);
+    defer a.free(buf);
+    var f = try SafeTensorsFile.deserialize(buf, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 0), (try f.get("z")).data.len);
+    try std.testing.expectEqual(@as(usize, 4), (try f.get("a")).data.len);
 }
 
 test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
