@@ -126,7 +126,8 @@ pub const Tensor = struct {
     name: []const u8,
     dtype: Dtype,
     shape: []const usize,
-    data: []align(8) const u8,
+    /// Only read and copied by the serializer; any alignment is accepted.
+    data: []const u8,
 };
 
 /// Expected byte length of a tensor: `dtype.size()` folded over every non-zero
@@ -849,17 +850,6 @@ fn isValidHeaderText(s: []const u8) bool {
     }
     return true;
 }
-
-/// Parses JSON header from a slice into tensor metadata, discarding
-/// `__metadata__`. Returned `TensorInfo.name` may borrow `json`; `json` must
-/// outlive any use of the returned metadata.
-fn parseHeader(json: []const u8, allocator: std.mem.Allocator) ![]TensorInfo {
-    return (try parseHeaderWithMetadata(json, allocator)).tensors;
-}
-
-/// For Zigrad's style convention. Same contract as `parseHeader`: returned
-/// names may borrow `json`, which must outlive their use.
-pub const parse_header = parseHeader;
 
 /// Parse exactly 4 hex digits at `start` into a u16.
 fn parseHex4(raw: []const u8, start: usize) !u16 {
@@ -2691,6 +2681,19 @@ test "same-size dtypes order by official discriminant, not name" {
     } else {
         try std.testing.expectEqualStrings("a", f.tensors[0].name);
     }
+}
+
+test "serialize accepts unaligned data slices" {
+    const a = std.testing.allocator;
+    // The serializer only copies bytes; input data need not be 8-aligned.
+    const backing: [4]u8 align(8) = .{ 0xaa, 1, 2, 3 };
+    const shape = [_]usize{3};
+    const tensors = [_]Tensor{.{ .name = "w", .dtype = .u8, .shape = &shape, .data = backing[1..4] }};
+    const bytes = try serializeTensors(&tensors, a);
+    defer a.free(bytes);
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3 }, (try f.get("w")).data);
 }
 
 test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
