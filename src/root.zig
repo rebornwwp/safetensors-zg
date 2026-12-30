@@ -137,6 +137,24 @@ pub const Tensor = struct {
     data: []align(8) const u8,
 };
 
+/// Expected byte length of a tensor: `dtype.size()` folded over every non-zero
+/// dim with checked multiplication, 0 when any dim is zero. Non-zero dims are
+/// bounded even when a zero dim makes the tensor empty (official dev fold:
+/// consumers still derive strides from them). Shared by serialize/deserialize
+/// so every file we write passes our own reader.
+fn expectedByteLen(dtype: Dtype, shape: []const usize) !usize {
+    var n: usize = dtype.size();
+    var has_zero = false;
+    for (shape) |d| {
+        if (d == 0) {
+            has_zero = true;
+            continue;
+        }
+        n = std.math.mul(usize, n, d) catch return Error.TensorShapeOverflow;
+    }
+    return if (has_zero) 0 else n;
+}
+
 fn stringLess(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
@@ -289,11 +307,7 @@ pub fn serializeTensorsWithMetadata(
     // and dtype, and the shape product must not overflow.
     var total_data_len: usize = 0;
     for (tensors) |tensor| {
-        var n: usize = 1;
-        for (tensor.shape) |d| {
-            n = std.math.mul(usize, n, d) catch return Error.TensorShapeOverflow;
-        }
-        const expected = std.math.mul(usize, n, tensor.dtype.size()) catch return Error.TensorShapeOverflow;
+        const expected = try expectedByteLen(tensor.dtype, tensor.shape);
         if (tensor.data.len != expected) return Error.TensorInvalidInfo;
         total_data_len += tensor.data.len;
     }
@@ -602,19 +616,7 @@ pub const SafeTensorsFile = struct {
         const data_section_len = data.len - header_end;
         var expected_start: usize = 0;
         for (parsed.tensors) |t| {
-            // Start from dtype.size() and bound all non-zero dims even when a
-            // zero dim makes the tensor empty, matching Rust's
-            // bitsize().checked_mul fold (multiplication cannot be skipped).
-            var n: usize = t.dtype.size();
-            var has_zero = false;
-            for (t.shape) |d| {
-                if (d == 0) {
-                    has_zero = true;
-                    continue;
-                }
-                n = std.math.mul(usize, n, d) catch return Error.TensorShapeOverflow;
-            }
-            const expected = if (has_zero) 0 else n;
+            const expected = try expectedByteLen(t.dtype, t.shape);
             const s = t.data_offset.start;
             const e = t.data_offset.end;
             if (e - s != expected) return Error.TensorInvalidInfo;
@@ -2509,6 +2511,29 @@ test "unpadded N with empty data section is consistent end-to-end (probe P8)" {
     var f = try SafeTensorsFile.deserialize(&buf, a);
     defer f.deinit();
     try std.testing.expectEqual(@as(usize, 0), (try f.get("t")).data.len);
+}
+
+test "serialize rejects overflowing non-zero dims even with a zero dim" {
+    const a = std.testing.allocator;
+    // 4 (F32 size) * 2^62 overflows usize even though shape[0] == 0. The
+    // reader rejects this (Appendix A #14); the writer must agree so every
+    // file we emit passes our own deserialize.
+    const shape = [_]usize{ 0, 4611686018427387904 };
+    const data: [0]u8 align(8) = .{};
+    const tensors = [_]Tensor{.{ .name = "w", .dtype = .f32, .shape = &shape, .data = &data }};
+    try std.testing.expectError(Error.TensorShapeOverflow, serializeTensors(&tensors, a));
+}
+
+test "zero-dim tensor roundtrips" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{ 0, 100, 100 };
+    const data: [0]u8 align(8) = .{};
+    const tensors = [_]Tensor{.{ .name = "w", .dtype = .f32, .shape = &shape, .data = &data }};
+    const bytes = try serializeTensors(&tensors, a);
+    defer a.free(bytes);
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    try std.testing.expectEqual(@as(usize, 0), (try f.get("w")).data.len);
 }
 
 test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
