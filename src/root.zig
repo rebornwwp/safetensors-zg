@@ -229,7 +229,9 @@ fn writeHeader(
         // shape
         try writer.writeAll("\"shape\":[");
         for (tensor.shape, 0..) |dim, i| {
-            if (i != 0) try writer.writeAll(", ");
+            // Compact separator like official serde_json::to_string, so a
+            // load->resave of an official file is byte-identical.
+            if (i != 0) try writer.writeAll(",");
             try writer.print("{}", .{dim});
         }
         try writer.writeAll("],");
@@ -2733,6 +2735,37 @@ test "serialize rejects file size overflow near maxInt" {
     const shape = [_]usize{len};
     const tensors = [_]Tensor{.{ .name = "a", .dtype = .u8, .shape = &shape, .data = fake }};
     try std.testing.expectError(Error.TensorShapeOverflow, serializeTensors(&tensors, a));
+}
+
+test "serialize writes compact shape like official" {
+    const a = std.testing.allocator;
+    // Official serde_json::to_string is compact: no space after the comma
+    // between shape dims. Matching it makes load->resave byte-identical.
+    const shape = [_]usize{ 2, 2 };
+    const data: [16]u8 align(8) = @splat(0);
+    const tensors = [_]Tensor{.{ .name = "w", .dtype = .f32, .shape = &shape, .data = &data }};
+    const bytes = try serializeTensors(&tensors, a);
+    defer a.free(bytes);
+    const expected = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}";
+    try std.testing.expectEqualSlices(u8, expected, bytes[8 .. 8 + expected.len]);
+    const n: usize = @intCast(std.mem.readInt(u64, bytes[0..8], .little));
+    try std.testing.expectEqual((expected.len + 7) & ~@as(usize, 7), n);
+}
+
+test "load then resave of an official multi-dim file is byte-identical" {
+    const a = std.testing.allocator;
+    const header = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}";
+    const buf = try testBuffer(a, header, 16);
+    defer a.free(buf);
+    const padded = (header.len + 7) & ~@as(usize, 7);
+    @memset(buf[8 + padded ..], 0xab); // recognizable data pattern
+    var f = try SafeTensorsFile.deserialize(buf, a);
+    defer f.deinit();
+    const v = try f.get("w");
+    const resaved = [_]Tensor{.{ .name = v.info.name, .dtype = v.info.dtype, .shape = v.info.shape, .data = v.data }};
+    const out = try serializeTensors(&resaved, a);
+    defer a.free(out);
+    try std.testing.expectEqualSlices(u8, buf, out);
 }
 
 test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
