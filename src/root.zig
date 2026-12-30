@@ -379,7 +379,7 @@ pub fn serializeTensorsWithMetadata(
     // The spec mandates a little-endian u64 header size, independent of host
     // endianness. Like the official serializer, N covers the space padding so
     // readers find tensor data at exactly 8 + N.
-    std.mem.writePackedInt(u64, out_buffer[0..8], 0, padded_len, .little);
+    std.mem.writePackedInt(u64, out_buffer[0..8], 0, @as(u64, padded_len), .little);
 
     // Pass 2: write header directly into the output buffer, then pad with spaces.
     var fw = std.Io.Writer.fixed(out_buffer[8 .. 8 + padded_len]);
@@ -582,8 +582,10 @@ pub const SafeTensorsFile = struct {
     /// outlive the returned file (treat all names as borrowed, like the data).
     pub fn deserialize(data: []const u8, allocator: std.mem.Allocator) !Self {
         if (data.len < 8) return Error.BufferTooSmall;
-        const header_size = std.mem.readPackedInt(u64, data[0..8], 0, .little);
-        if (header_size > MAX_HEADER_SIZE) return Error.HeaderOverflow;
+        const header_size_raw = std.mem.readPackedInt(u64, data[0..8], 0, .little);
+        if (header_size_raw > MAX_HEADER_SIZE) return Error.HeaderOverflow;
+        // MAX_HEADER_SIZE (100 MB) fits usize even on 32-bit targets.
+        const header_size: usize = @intCast(header_size_raw);
         const header_end = 8 + header_size;
         if (header_end > data.len) return Error.BufferTooSmall;
 
@@ -1328,7 +1330,7 @@ fn validateSkippedString(raw: []const u8) !void {
 fn testBuffer(allocator: std.mem.Allocator, header: []const u8, data_len: usize) ![]align(8) u8 {
     const padded = (header.len + 7) & ~(@as(usize, 7));
     const buf = try allocator.alignedAlloc(u8, .@"8", 8 + padded + data_len);
-    std.mem.writeInt(u64, buf[0..8], padded, .little);
+    std.mem.writeInt(u64, buf[0..8], @as(u64, padded), .little);
     @memcpy(buf[8 .. 8 + header.len], header);
     if (padded > header.len) @memset(buf[8 + header.len .. 8 + padded], ' ');
     @memset(buf[8 + padded ..], 0);
@@ -1649,7 +1651,7 @@ test "header size is little-endian per spec" {
     // endianness (safetensors spec).
     const padded_len = (expected_header.len + 7) & ~(@as(usize, 7));
     var expected_prefix: [8]u8 = undefined;
-    std.mem.writeInt(u64, &expected_prefix, padded_len, .little);
+    std.mem.writeInt(u64, &expected_prefix, @as(u64, padded_len), .little);
     try testing.expectEqualSlices(u8, &expected_prefix, bytes[0..8]);
 }
 
@@ -1671,7 +1673,7 @@ test "serialized files are readable by the official reader layout" {
     const bytes = try serializeTensors(tensors.items, testing.allocator);
     defer testing.allocator.free(bytes);
 
-    const n = std.mem.readInt(u64, bytes[0..8], .little);
+    const n: usize = @intCast(std.mem.readInt(u64, bytes[0..8], .little));
     try testing.expect(n % 8 == 0);
     try testing.expectEqual(bytes.len, 8 + n + data.len);
 
@@ -1762,7 +1764,7 @@ test "deserialize accepts unaligned buffer for u8 tensors" {
     const backing = try allocator.alloc(u8, file_size + 1);
     defer allocator.free(backing);
     const buf = backing[1..]; // deliberately misaligned start
-    std.mem.writeInt(u64, buf[0..8], padded, .little);
+    std.mem.writeInt(u64, buf[0..8], @as(u64, padded), .little);
     @memcpy(buf[8 .. 8 + header.len], header);
     @memset(buf[8 + header.len .. 8 + padded], ' ');
     @memcpy(buf[8 + padded ..], &[_]u8{ 1, 2, 3 });
@@ -2169,7 +2171,7 @@ test "deserialize" {
     defer allocator.free(aligned_buffer);
 
     // Write header size (padded length, like the official serializer)
-    std.mem.writePackedInt(u64, aligned_buffer[0..8], 0, padded_header_size, .little);
+    std.mem.writePackedInt(u64, aligned_buffer[0..8], 0, @as(u64, padded_header_size), .little);
 
     // Write header and pad to 8-byte boundary
     @memcpy(aligned_buffer[8 .. 8 + header_size], header);
@@ -2336,7 +2338,7 @@ test "serializeTensorsWithMetadata writes sorted __metadata__ and roundtrips" {
 
     const bytes = try serializeTensorsWithMetadata(&tensors, meta, a);
     defer a.free(bytes);
-    const json_len = std.mem.readInt(u64, bytes[0..8], .little);
+    const json_len: usize = @intCast(std.mem.readInt(u64, bytes[0..8], .little));
     try std.testing.expect(std.mem.startsWith(u8, bytes[8 .. 8 + json_len],
         "{\"__metadata__\":{\"a\\\"b\":\"c\\nd\",\"format\":\"pt\",\"z\":\"1\"},\"w\":"));
 
