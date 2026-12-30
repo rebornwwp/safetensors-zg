@@ -2603,6 +2603,86 @@ test "non-object __metadata__ value reports InvalidMetadata" {
     try std.testing.expectError(Error.InvalidMetadata, SafeTensorsFile.deserialize(buf, a));
 }
 
+test "buffer smaller than 8 bytes rejected" {
+    const a = std.testing.allocator;
+    const short = [_]u8{ 0, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expectError(Error.BufferTooSmall, SafeTensorsFile.deserialize(&.{}, a));
+    try std.testing.expectError(Error.BufferTooSmall, SafeTensorsFile.deserialize(&short, a));
+}
+
+test "declared header beyond buffer rejected" {
+    const a = std.testing.allocator;
+    var buf: [16]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], 100, .little);
+    @memset(buf[8..], 0);
+    try std.testing.expectError(Error.BufferTooSmall, SafeTensorsFile.deserialize(&buf, a));
+}
+
+test "header over MAX_HEADER_SIZE rejected" {
+    const a = std.testing.allocator;
+    var buf: [16]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], MAX_HEADER_SIZE + 1, .little);
+    @memset(buf[8..], 0);
+    try std.testing.expectError(Error.HeaderOverflow, SafeTensorsFile.deserialize(&buf, a));
+}
+
+test "MAX_HEADER_SIZE boundary is inclusive" {
+    const a = std.testing.allocator;
+    var buf: [16]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], MAX_HEADER_SIZE, .little);
+    @memset(buf[8..], 0);
+    // N == MAX passes the size limit; the buffer is simply too short.
+    try std.testing.expectError(Error.BufferTooSmall, SafeTensorsFile.deserialize(&buf, a));
+}
+
+test "scalar shape roundtrips" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{};
+    const data: [4]u8 align(8) = @bitCast(@as(f32, 1.5));
+    const tensors = [_]Tensor{.{ .name = "s", .dtype = .f32, .shape = &shape, .data = &data }};
+    const bytes = try serializeTensors(&tensors, a);
+    defer a.free(bytes);
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    const v = try f.get("s");
+    try std.testing.expectEqual(@as(usize, 0), v.info.shape.len);
+    try std.testing.expectEqualSlices(u8, &data, v.data);
+}
+
+test "NUL-containing name roundtrips via \\u0000 escape" {
+    const a = std.testing.allocator;
+    const shape = [_]usize{1};
+    const data: [1]u8 align(8) = .{7};
+    const tensors = [_]Tensor{.{ .name = "a\x00b", .dtype = .u8, .shape = &shape, .data = &data }};
+    const bytes = try serializeTensors(&tensors, a);
+    defer a.free(bytes);
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    try std.testing.expectEqualSlices(u8, &data, (try f.get("a\x00b")).data);
+
+    // The same name written as a literal \u0000 escape in an external header.
+    const header = "{\"a\\u0000b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+    const buf = try testBuffer(a, header, 1);
+    defer a.free(buf);
+    var g = try SafeTensorsFile.deserialize(buf, a);
+    defer g.deinit();
+    try std.testing.expectEqual(@as(usize, 1), (try g.get("a\x00b")).data.len);
+}
+
+test "large dim count roundtrips" {
+    const a = std.testing.allocator;
+    const shape: [1000]usize = @splat(1);
+    const data: [1]u8 align(8) = .{7};
+    const tensors = [_]Tensor{.{ .name = "w", .dtype = .u8, .shape = &shape, .data = &data }};
+    const bytes = try serializeTensors(&tensors, a);
+    defer a.free(bytes);
+    var f = try SafeTensorsFile.deserialize(bytes, a);
+    defer f.deinit();
+    const v = try f.get("w");
+    try std.testing.expectEqual(@as(usize, 1000), v.info.shape.len);
+    try std.testing.expectEqualSlices(u8, &data, v.data);
+}
+
 test "serializeTensorsWithMetadata rejects invalid UTF-8 metadata strings" {
     const a = std.testing.allocator;
     const shape = [_]usize{1};
